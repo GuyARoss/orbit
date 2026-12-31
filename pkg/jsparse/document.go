@@ -307,21 +307,18 @@ func (p *DefaultJSDocument) formatImportLine(line string) *ImportDependency {
 	// we can validate this by checking if the import path is a dir
 	if isIndexPath(finalPath) {
 		finalPath += "/index"
-		cleanWebDirPaths = append(cleanWebDirPaths, "index")
 	}
 
-	extension := pageExtension(verifyPath(finalPath))
-
-	finalPath = strings.ReplaceAll(finalPath, fmt.Sprintf(".%s", extension), "")
-	newPath := fmt.Sprintf("'../../../%s.%s'", finalPath, extension)
+	if filepath.Ext(finalPath) == "" {
+		finalPath += "." + pageExtension(verifyPath(finalPath))
+	}
+	newPath := fmt.Sprintf("'../../../%s'", finalPath)
 
 	statementWithoutPath := strings.Replace(line, fmt.Sprintf("%c%s%c", pathChar, path, pathChar), newPath, 1)
 
-	initialPath := strings.ReplaceAll(strings.Join(cleanWebDirPaths, "/"), fmt.Sprintf(".%s", extension), "")
-
 	return &ImportDependency{
 		FinalStatement: statementWithoutPath,
-		InitialPath:    fmt.Sprintf("%s.%s", initialPath, extension),
+		InitialPath:    finalPath,
 		Type:           importType,
 	}
 }

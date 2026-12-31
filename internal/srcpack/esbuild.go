@@ -104,7 +104,7 @@ func (s *Component) writeBundle(result api.BuildResult) error {
 		return buildError(result.Errors)
 	}
 
-	deps, err := bundleDependencies(result.Metafile, s.originalFilePath, s.options.NodeModuleDir)
+	deps, err := bundleDependencies(result.Metafile, s.originalFilePath, s.webDir, s.options.NodeModuleDir)
 	if err != nil {
 		return err
 	}
@@ -163,7 +163,7 @@ func (s *Component) writeBundle(result api.BuildResult) error {
 
 // Each build has one entry, so its inputs are exactly the transitive files
 // needed to rebuild this page, including CSS and imports through index files.
-func bundleDependencies(meta, page, modules string) ([]string, error) {
+func bundleDependencies(meta, page, webDir, modules string) ([]string, error) {
 	var result struct {
 		Inputs map[string]struct{} `json:"inputs"`
 	}
@@ -174,29 +174,52 @@ func bundleDependencies(meta, page, modules string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	absolute := filepath.IsAbs(page)
-	if absolute {
-		page, err = filepath.Rel(cwd, page)
-		if err != nil {
-			return nil, err
+	absolute := func(path string) string {
+		if filepath.IsAbs(path) {
+			return filepath.Clean(path)
 		}
+		return filepath.Join(cwd, path)
 	}
-	if filepath.IsAbs(modules) {
-		modules, _ = filepath.Rel(cwd, modules)
+	// esbuild reports inputs relative to the resolved working directory.
+	// Filter by real path, then restore the project path used by fsnotify.
+	realCwd := resolvedPath(cwd)
+	root := absolute(webDir)
+	realRoot := resolvedPath(root)
+	entry := resolvedPath(absolute(page))
+	if modules != "" {
+		modules = resolvedPath(absolute(modules)) + string(filepath.Separator)
 	}
 	var inputs []string
 	for name := range result.Inputs {
 		path := sourcePath(name)
-		if name == "<stdin>" || path == filepath.Clean(page) ||
-			strings.Contains("/"+filepath.ToSlash(path), "/node_modules/") ||
-			(modules != "" && strings.HasPrefix(path, filepath.Clean(modules)+string(filepath.Separator))) {
+		if name == "<stdin>" || strings.Contains("/"+filepath.ToSlash(path), "/node_modules/") {
 			continue
 		}
-		if absolute {
-			path = filepath.Join(cwd, path)
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(realCwd, path)
+		}
+		if path == entry || (modules != "" && strings.HasPrefix(path, modules)) {
+			continue
+		}
+		if root != realRoot && strings.HasPrefix(path, realRoot+string(filepath.Separator)) {
+			path = filepath.Join(root, path[len(realRoot):])
+		}
+		if !filepath.IsAbs(page) {
+			path, err = filepath.Rel(cwd, path)
+			if err != nil {
+				return nil, err
+			}
 		}
 		inputs = append(inputs, path)
 	}
 	sort.Strings(inputs)
 	return inputs, nil
+}
+
+func resolvedPath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	// The configured module directory need not exist.
+	return path
 }

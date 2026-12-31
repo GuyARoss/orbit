@@ -81,6 +81,42 @@ export default View`)
 	}
 }
 
+func TestSymlinkedProjectDependencies(t *testing.T) {
+	// macOS exposes its temporary directory through /var -> /private/var.
+	// The watcher sees the original path even when esbuild resolves the link.
+	root := filepath.Join(t.TempDir(), "project")
+	if err := os.Symlink(t.TempDir(), root); err != nil {
+		t.Skipf("cannot create a directory symlink: %v", err)
+	}
+	modules := filepath.Join(root, "packages")
+	writeSource(t, modules, "library/index.js", "export default 'library'")
+	entry := writeSource(t, root, "pages/home.js", `import message from "../message"
+import library from "library"
+import "./home.css"
+const Home = () => console.log(message, library)
+export default Home`)
+	message := writeSource(t, root, "message.js", "export default 'hello'")
+	sheet := writeSource(t, root, "pages/home.css", "body { color: red }")
+
+	packer := NewDefaultPacker(root, nil, BundleOptions{
+		Mode: "development", OutDir: t.TempDir(), NodeModuleDir: modules, Incremental: true,
+	})
+	page, err := packer.PackSingle(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer page.Dispose()
+	inputs := PackedComponentList{page}.SourceMap()
+	if len(inputs) != 2 {
+		t.Fatalf("expected only local imports, got %v", inputs)
+	}
+	for _, path := range []string{message, sheet} {
+		if pages := inputs.FindRoot(path); len(pages) != 1 || pages[0] != entry {
+			t.Errorf("watcher lost import %s: %v", path, inputs)
+		}
+	}
+}
+
 func TestIncrementalBundle(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	dir, out := t.TempDir(), t.TempDir()

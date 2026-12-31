@@ -8,29 +8,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode"
 )
 
-// pageExtension attempts to determine the provided strings (importPath) file extension
-// this can be used to determine an extension when one is not present on the file path
-// if one is present, it returns in empty string, rather than the one present on the line.
+// For extensionless imports, prefer an existing .js file and fall back to JSX.
 func pageExtension(importPath string) string {
-	split := strings.Split(importPath, ".")
-
-	if len(split) > 2 {
-		// an extension is already present on the resource.
-		return split[len(split)-1]
+	if ext := filepath.Ext(importPath); ext != "" {
+		return strings.TrimPrefix(ext, ".")
 	}
-
-	extension := "js"
-	// todo(issue/#11): context should be used here to pass in a "defaultExtension" type
-	// provided by the pages web wrapper method.
-	_, err := os.Stat(fmt.Sprintf("%s.js", importPath))
-	if err != nil {
-		extension = "jsx"
+	if _, err := os.Stat(importPath + ".js"); err == nil {
+		return "js"
 	}
-	return extension
+	return "jsx"
 }
 
 var ErrFunctionExport = errors.New("function export cannot be the name of the default export")

@@ -36,6 +36,7 @@ type Component struct {
 	contentHash      string
 	dependencies     []string
 	originalFilePath string
+	webDir           string
 	name             string
 	m                sync.Mutex
 	buildContext     api.BuildContext
@@ -85,6 +86,7 @@ func NewComponent(ctx context.Context, opts *NewComponentOpts) (PackComponent, e
 		bundleKey:        key,
 		webWrapper:       wrapper,
 		originalFilePath: opts.FilePath,
+		webDir:           opts.WebDir,
 		document:         page,
 		options:          opts.BundleOptions,
 	}

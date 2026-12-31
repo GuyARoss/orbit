@@ -25,6 +25,7 @@ const cssNamespace = "orbit-css"
 // The browser and Node builds then agree regardless of their other inputs.
 func cssModules(build api.PluginBuild) {
 	root, rootErr := filepath.Abs(build.InitialOptions.AbsWorkingDir)
+	root = resolvedPath(root)
 	build.OnResolve(api.OnResolveOptions{Filter: `\.css([?#].*)?$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
 		if args.PluginData == cssNamespace {
 			return api.OnResolveResult{}, nil

@@ -24,6 +24,8 @@ func TestFormatImportLine(t *testing.T) {
 		{`import React from "../react"`, "import React from '../../../test/react.jsx'"},
 		{"import { tool } from '../tools/test'", "import { tool } from '../../../test/tools/test.jsx'"},
 		{"import { tool } from '../tools/test.js'", "import { tool } from '../../../test/tools/test.js'"},
+		{"import Thing from './ui.v2/thing'", "import Thing from '../../../thing/ui.v2/thing.jsx'"},
+		{"import Thing from './ui.js/thing.js'", "import Thing from '../../../thing/ui.js/thing.js'"},
 		{"import 'thing.css'", "import 'thing.css'"},
 	}
 
