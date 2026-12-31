@@ -8,52 +8,26 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"unicode"
 )
 
-// pageExtension attempts to determine the provided strings (importPath) file extension
-// this can be used to determine an extension when one is not present on the file path
-// if one is present, it returns in empty string, rather than the one present on the line.
+// For extensionless imports, prefer an existing .js file and fall back to JSX.
 func pageExtension(importPath string) string {
-	split := strings.Split(importPath, ".")
-
-	if len(split) > 2 {
-		// an extension is already present on the resource.
-		return split[len(split)-1]
+	if ext := filepath.Ext(importPath); ext != "" {
+		return strings.TrimPrefix(ext, ".")
 	}
-
-	extension := "js"
-	// todo(issue/#11): context should be used here to pass in a "defaultExtension" type
-	// provided by the pages web wrapper method.
-	_, err := os.Stat(fmt.Sprintf("%s.js", importPath))
-	if err != nil {
-		extension = "jsx"
+	if _, err := os.Stat(importPath + ".js"); err == nil {
+		return "js"
 	}
-	return extension
+	return "jsx"
 }
 
 var ErrFunctionExport = errors.New("function export cannot be the name of the default export")
 var ErrInvalidName = errors.New("variable name is invalid")
 
-// extractDefaultExportName finds and returns an export name
-// (if applicable) found within the provided line.
-func extractDefaultExportName(line string) (string, error) {
-	exportData := strings.Split(line, string(ExportDefaultToken))
-	if len(exportData[1]) == 0 {
-		return "", ErrFunctionExport
-	}
-
-	possibleName := strings.Trim(exportData[1][1:], " ")
-
-	if !unicode.IsLetter(rune(possibleName[0])) {
-		return "", nil
-	}
-
-	return possibleName, nil
-}
-
-func parseArgs(line string) (JSDocArgList, error) {
+func parseArgs(line string) JSDocArgList {
 	isInCtx := false
 	args := make(JSDocArgList, 0)
 
@@ -104,22 +78,20 @@ func parseArgs(line string) (JSDocArgList, error) {
 		}
 	}
 
-	return args, nil
+	return args
 }
 
 func extractJSTokenName(line string, token JSToken) (string, error) {
-	exportData := strings.Split(line, string(token))
-	if len(exportData) == 0 {
+	_, rest, ok := strings.Cut(line, string(token))
+	if !ok {
 		return "", nil
 	}
-
-	if len(exportData[1]) == 0 {
+	if rest == "" {
 		return "", ErrFunctionExport
 	}
 
-	valid := []rune{}
-	for _, k := range exportData[1][1:] {
-		// @@todo validate i of 0 to ensure it is letter
+	var valid []rune
+	for _, k := range strings.TrimSpace(rest) {
 		if unicode.IsLetter(k) || unicode.IsNumber(k) {
 			valid = append(valid, k)
 			continue
@@ -157,6 +129,9 @@ func lineImportType(line string) ImportType {
 	pathToken := pathToken(line)
 	path := subsetRune(line, rune(pathToken), rune(pathToken))
 
+	if len(path) < 2 {
+		return ModuleImportType
+	}
 	if path[0] == '.' || path[0] == '/' {
 		return LocalImportType
 	}

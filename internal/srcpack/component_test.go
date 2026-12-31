@@ -6,6 +6,8 @@ package srcpack
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/GuyARoss/orbit/pkg/jsparse"
@@ -20,9 +22,10 @@ func TestNewComponent_BundleKey(t *testing.T) {
 		k string
 	}{
 		{&NewComponentOpts{
-			FilePath:   "something.test",
-			WebDir:     "./webDir",
-			DefaultKey: "thing",
+			FilePath:      testEntry(t),
+			BundleOptions: BundleOptions{OutDir: t.TempDir()},
+			WebDir:        "./webDir",
+			DefaultKey:    "thing",
 			JSParser: &mock.MockJSParser{
 				Err:           nil,
 				ParseDocument: mock.NewMockJSDocument("test", "jsx", "test"),
@@ -63,8 +66,7 @@ func TestNewComponent_Failures(t *testing.T) {
 				Err:           nil,
 				ParseDocument: mock.NewMockJSDocument("test", "jsx", "test"),
 			},
-			JSWebWrappers:       []webwrap.JSWebWrapper{&webwrapmock.MockWrapper{Satisfy: true, FailBundle: true}},
-			SkipFirstPassBundle: false,
+			JSWebWrappers: []webwrap.JSWebWrapper{&webwrapmock.MockWrapper{Satisfy: true, FailBundle: true}},
 		}},
 
 		// default export is not present
@@ -84,10 +86,12 @@ func TestNewComponent_Failures(t *testing.T) {
 	}
 }
 
-func TestParsePath(t *testing.T) {
-	expected := "thing/something"
-	if got := parsePath("./thing/something"); got != expected {
-		t.Errorf("expected '%s' got '%s'", expected, got)
+func TestComponentLookupNormalizesPaths(t *testing.T) {
+	page := &Component{originalFilePath: "./pages/example.jsx"}
+	pages := make(PackComponentFileMap)
+	pages.Set(page)
+	if pages.Find("pages/nested/../example.jsx") != page {
+		t.Error("expected equivalent paths to identify the same component")
 	}
 }
 
@@ -110,9 +114,10 @@ func TestFindBundleKey(t *testing.T) {
 
 func TestRepack(t *testing.T) {
 	comp, err := NewComponent(context.TODO(), &NewComponentOpts{
-		FilePath:   "something.test",
-		WebDir:     "./webDir",
-		DefaultKey: "thing",
+		FilePath:      testEntry(t),
+		BundleOptions: BundleOptions{OutDir: t.TempDir()},
+		WebDir:        "./webDir",
+		DefaultKey:    "thing",
 		JSParser: &mock.MockJSParser{
 			Err:           nil,
 			ParseDocument: mock.NewMockJSDocument("test", "jsx", "test"),
@@ -128,5 +133,35 @@ func TestRepack(t *testing.T) {
 	if err != nil {
 		t.Errorf("error should not be thrown during repack '%s'", err)
 		return
+	}
+}
+
+func testEntry(t *testing.T) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "test.js")
+	if err := os.WriteFile(file, []byte("export default () => {}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func TestStaticHTMLReuse(t *testing.T) {
+	doc := jsparse.NewEmptyDocument()
+	c := Component{document: doc, webWrapper: &webwrap.ReactCSR{}}
+	if c.IsStaticResource() {
+		t.Fatal("client-only pages must ignore HTML left by a previous SSR build")
+	}
+	c.webWrapper = &webwrap.ReactHydrate{}
+	if !c.IsStaticResource() {
+		t.Fatal("expected static HTML for SSR without props")
+	}
+	c.options.Incremental = true
+	if c.IsStaticResource() {
+		t.Fatal("dev sessions must use the current reload client")
+	}
+	c.options.Incremental = false
+	doc.DefaultExport().Args = []string{"props"}
+	if c.IsStaticResource() {
+		t.Fatal("server pages with props must render per request")
 	}
 }

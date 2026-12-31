@@ -2,82 +2,86 @@
 # This source code is licensed under the GNU GPLv3 found in the
 # license file in the root directory of this source tree.
 
-import pytest
-import os
+from pathlib import Path
+import re
 import subprocess
 
-def _read_all_lines(path):
-    f = open(path, "r")
-    lines = f.readlines()
-    f.close()
 
-    return lines
+EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
-class Test_ReactOrbitServer:
-    audit_path: str = "./page.audit"
 
-    @pytest.fixture(scope="class")
-    def path(self):
-        temp_dir = os.getcwd()
+def build(example, audit_path, *flags):
+    subprocess.run(
+        ["./orbit", "build", f"--audit_path={audit_path}", *flags],
+        cwd=example,
+        check=True,
+    )
+    header, *pages = audit_path.read_text().splitlines()
+    assert header == "audit: components"
+    assert pages, "expected at least one page"
+    return [page.split()[1] for page in pages]
 
-        example_path = "./examples/basic-react"
-        os.chdir(example_path)
 
-        yield os.getcwd()
+def test_react_build(tmp_path):
+    example = EXAMPLES / "basic-react"
+    bundles = build(example, tmp_path / "page.audit", "--package_name=orbitgen")
+    for bundle in bundles:
+        assert (example / ".orbit" / "dist" / f"{bundle}.js").is_file()
 
-        os.chdir(temp_dir)
+    subprocess.run(
+        ["go", "build", "-o", tmp_path / "server", "main.go"],
+        cwd=example,
+        check=True,
+    )
 
-    @pytest.fixture(autouse=True)
-    def orbit_run_on_example(self, path):
-        try:
-            subprocess.check_output(
-                [f"{path}/orbit build --package_name=orbitgen --audit_path={self.audit_path}"], shell=True
-            )
-        except:
-            subprocess.check_output(
-                [f"{path}/orbit build --pacname=orbitgen --auditpage={self.audit_path}"], shell=True
-            )
 
-    def test_can_compile_autogen(self, path):
-        subprocess.check_output([f"go build {path}/main.go"], shell=True)
+def test_spa_build(tmp_path):
+    dist = tmp_path / "dist"
+    (bundle,) = build(
+        EXAMPLES / "spa",
+        tmp_path / "page.audit",
+        "--spa_entry_path=./pages/app.jsx",
+        f"--spa_out_dir={dist}",
+    )
+    assert (dist / f"{bundle}.js").is_file()
+    assert (dist / "index.html").is_file()
 
-    def test_is_orbit_dist_valid(self, path):
-        lines = _read_all_lines(self.audit_path)
 
-        assert lines[0] == "audit: components\n", "audit file should be component audit"
+def test_css_modules_across_client_and_static_builds(tmp_path):
+    example = EXAMPLES / "basic-react"
+    (tmp_path / "node_modules").symlink_to(example / "node_modules", target_is_directory=True)
+    (tmp_path / "pages").mkdir()
+    pages = {"Left": "11px", "Right": "22px"}
+    for name, size in pages.items():
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "styles.css").write_text(f".title {{ font-size: {size} }}")
+        (tmp_path / "pages" / f"{name}.jsx").write_text(
+            f'import styles from "../{name}/styles.css"\n'
+            f'const {name} = () => <h1 className={{styles.title}}>{name}</h1>\n'
+            f'export default {name}\n'
+        )
 
-        for i in lines[1:]:
-            bundle = i.split(" ")[1].strip()
-            assert os.path.isfile(
-                f"{path}/.orbit/dist/{bundle}.js"
-            ), f"bundle file was not created {path}/.orbit/dist/{bundle}.js"
+    cli = example / "orbit"
+    subprocess.run([cli, "build", "--audit_path=pages.audit"], cwd=tmp_path, check=True)
+    audit = (tmp_path / "pages.audit").read_text().splitlines()[1:]
+    keys = dict(line.split() for line in audit)
+    dist = tmp_path / ".orbit/dist"
+    client = {name: (dist / f"{key}.js").read_text() for name, key in keys.items()}
 
-class Test_ReactSPA:
-    audit_path: str = './page.audit'
-    spa_out_dir: str = './dist'
-
-    @pytest.fixture(scope="class")
-    def path(self):
-        temp_dir = os.getcwd()
-
-        example_path = "./examples/spa"
-        os.chdir(example_path)
-
-        yield os.getcwd()
-
-        os.chdir(temp_dir)
-
-    @pytest.fixture(autouse=True)    
-    def orbit_run_on_example(self, path):
-        subprocess.check_output([f"{path}/orbit build --spa_entry_path=./pages/app.jsx --audit_path={self.audit_path} --spa_out_dir={self.spa_out_dir}"], shell=True)
-
-    def test_is_dist_found(self, path):
-        lines = _read_all_lines(self.audit_path)
-        assert lines[0] == "audit: components\n", "audit file should be component audit"
-
-        bundle_id = lines[1].split(" ")[1].strip()
-        res = os.listdir(self.spa_out_dir)
-
-        assert f"{bundle_id}.js" in res, "bundle not found in the dist"
-        assert "index.html" in res, "index not found in the dist"
-            
+    subprocess.run([cli, "deploy"], cwd=tmp_path, check=True, timeout=30)
+    classes = set()
+    for name, size in pages.items():
+        html = (tmp_path / "static" / f"{name}.html").read_text()
+        head, body = html.split("</head>")
+        match = re.search(r'<h1 class="([^"]+)"', body)
+        assert match and "<script" not in html
+        css_class = match.group(1)
+        assert css_class not in classes
+        classes.add(css_class)
+        rule = f".{css_class}{{font-size:{size}}}"
+        assert rule in "".join(head.split())
+        assert rule in client[name]
+        assert all(other not in head for other in pages.values() if other != size)
+        # Node renders all pages in one bundle. Each client builds independently.
+        hydration = (dist / f"{keys[name]}.js").read_text()
+        assert f'"{css_class}"' in hydration

@@ -7,7 +7,6 @@ package hotreload
 import (
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/GuyARoss/orbit/pkg/hotreload/mock"
 	"github.com/gorilla/websocket"
@@ -155,22 +154,7 @@ func TestNewSocket(t *testing.T) {
 	redirectionKeys := []string{"apple", "orange"}
 
 	n := New()
-	type localSession struct {
-		didRedirect bool
-	}
-
-	s := &localSession{
-		didRedirect: false,
-	}
-	go func(r *localSession) {
-		resp := <-n.Redirected
-		if len(resp.BundleKeys) == len(redirectionKeys) {
-			r.didRedirect = true
-		}
-
-		r.didRedirect = true
-	}(s)
-
+	n.Redirected = make(chan RedirectionEvent, 1)
 	n.skipUpgrade = true
 	n.socket = &mock.MockSocket{
 		ReadData: &SocketRequest{
@@ -180,9 +164,13 @@ func TestNewSocket(t *testing.T) {
 	}
 	n.HandleWebSocket(&mock.MockResponseWriter{}, &http.Request{})
 
-	time.Sleep(100 * time.Millisecond) // ensure that the channel has enough time to sync.
-	if !s.didRedirect {
-		t.Error("expected redirect on socket init\n")
+	select {
+	case event := <-n.Redirected:
+		if len(event.BundleKeys) != len(redirectionKeys) {
+			t.Error("expected redirected bundle keys")
+		}
+	default:
+		t.Error("expected redirect on socket init")
 	}
 
 	if len(n.currentBundleKeys) != len(redirectionKeys) {

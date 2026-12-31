@@ -1,83 +1,57 @@
-function isHotReloadReady() {
-    return document.getElementsByClassName('orbit_bk').length > 0
-}
-
-function debugData() {
-    return JSON.parse(document.getElementById("debug_data").innerText)
-}
-
-async function createSocket() {    
-    return new Promise((res, rej) => {
-        let failCounter = 0
-        const createSockInterval = setInterval(() => {
-            try {
-                const debug = debugData()
-    
-                const socket = new WebSocket(`ws://localhost:${debug?.hotReloadPort}/ws`);                
-                clearInterval(createSockInterval)
-    
-                res(socket) 
-            } catch {
-                failCounter += 1
-     
-                if (failCounter === 5) {
-                    clearInterval(createSockInterval)
-    
-                    rej("socket connection could not be established.")
-                    return
-                }
-            }
-        }, 500)        
-    }) 
-}
-
-async function initHotReload() {
-    const primaryKeys = Array.from(document.getElementsByClassName("orbit_bk")).map(x => {
-        const k = x.attributes["src"].value.split("/")
-        return k[k.length -1].replace(".js", "")
-    })
-    
-    try {
-        const socket = await createSocket()
-
-        socket.onopen = function() {        
-            socket.send(JSON.stringify({
-                operation: "pages",
-                value: primaryKeys,
-            }))
+// The Go app chooses its own port. Probe the browser's origin after a
+// restart so a slow startup doesn't leave the tab on a connection error.
+async function reloadAfterRestart() {
+    for (let attempt = 0; attempt < 100; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100))
+        try {
+            await fetch("/p/hotreload.js", { method: "HEAD", cache: "no-store" })
+            window.location.reload()
+            return
+        } catch {
+            // The process has started and is still opening its listener.
         }
-    
-        socket.onmessage = function(event) {
-            const incoming = JSON.parse(event.data)
-    
-            switch (incoming?.operation) {
-                case "reload": {
-                    resetNotices()
-                    window.location.reload()
-                }
-                case "logger": {
-                    const [logLevel, message] = incoming?.value
-                    attachNoticeFrame(message, logLevel, 'compiler')
-                }
-            }
-        }
-    } catch(err) {
-        console.log(err)
-    }    
-}
-
-const interval = setInterval(() => {
-    if (isHotReloadReady()) {
-        clearInterval(interval)
-
-        initHotReload()
     }
-})
-
-let globalNotices = []
-const resetNotices = () => {
-    globalNotices = []
+    attachNoticeFrame("Go app did not respond after restarting. Check the terminal.", 2, "server")
 }
+
+// A micro-frontend can contain several blocking scripts. Wait until all of
+// their tags have been parsed before reporting the active bundles to Orbit.
+function initHotReload() {
+    const primaryKeys = Array.from(document.querySelectorAll("script.orbit_bk"), script =>
+        script.src.split("/").pop().split(".")[0]
+    )
+    const debug = JSON.parse(document.getElementById("debug_data").textContent)
+    const socket = new WebSocket(`ws://localhost:${debug.hotReloadPort}/ws`)
+
+    socket.onopen = () => {
+        socket.send(JSON.stringify({ operation: "pages", value: primaryKeys }))
+    }
+
+    socket.onmessage = event => {
+        const incoming = JSON.parse(event.data)
+        switch (incoming.operation) {
+            case "restart":
+                reloadAfterRestart()
+                break
+            case "reload":
+                window.location.reload()
+                break
+            case "logger": {
+                const [logLevel, message] = incoming.value
+                attachNoticeFrame(message, logLevel, "compiler")
+                break
+            }
+        }
+    }
+}
+
+if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initHotReload, { once: true })
+} else {
+    initHotReload()
+}
+
+const globalNotices = []
 
 window.onerror = function(error) {
     attachNoticeFrame(error, 2)
@@ -89,11 +63,11 @@ function attachNoticeFrame(message, logLevel=2, origin='client') {
     }
     
     if (globalNotices.length === 1) {
-        document.querySelector('body').innerHTML += renderNoticeFrame({
+        document.body.insertAdjacentHTML('beforeend', renderNoticeFrame({
             stack: globalNotices,
             logLevel,
             origin,
-        })
+        }))
     } else {
         document.getElementById('orbit-notice-frame').innerHTML = renderNoticeFrame({
             stack: globalNotices,
@@ -131,6 +105,9 @@ function renderNoticeFrame({
 }) {        
     const { message, logLevel, origin } = stack[currentNoticeIdx]
 
+    const escaped = document.createElement("span")
+    escaped.textContent = message
+
     const logStr = ({
         [0]: 'Info',
         [1]: 'Warning',
@@ -158,7 +135,7 @@ function renderNoticeFrame({
         <div style="
             margin-top: 20px;
         ">
-            ${message}
+            ${escaped.innerHTML}
         </div>
     </div>
     `

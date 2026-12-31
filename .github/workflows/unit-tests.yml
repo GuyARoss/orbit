@@ -8,31 +8,31 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
     - name: Install Go
-      uses: actions/setup-go@v2
+      uses: actions/setup-go@v7
       with:
         go-version: ${{ matrix.go-version }}
-    - name: Checkout code
-      uses: actions/checkout@v2
+        cache: false
     - name: Test
       run: go test `go list ./... | grep -v examples | grep -v pkg/webwrap`
 
   test-cache:
     runs-on: ubuntu-latest
     steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
     - name: Install Go
-      uses: actions/setup-go@v2
+      uses: actions/setup-go@v7
       with:
         go-version: 1.18.x
-    - name: Checkout code
-      uses: actions/checkout@v2
-    - uses: actions/cache@v2
+        cache: false
+    - uses: actions/cache@v4
       with:
         path: |
-          ~/go/pkg/mod              # Module download cache
-          ~/.cache/go-build         # Build cache (Linux)
-          ~/Library/Caches/go-build # Build cache (Mac)
-          '%LocalAppData%\go-build' # Build cache (Windows)
+          ~/go/pkg/mod
+          ~/.cache/go-build
         key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
         restore-keys: |
           ${{ runner.os }}-go-

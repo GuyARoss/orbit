@@ -5,42 +5,30 @@
 package webwrap
 
 import (
-	"context"
-	"crypto/md5"
 	"embed"
-	"encoding/hex"
-	"errors"
-	"fmt"
-	"io"
 	"io/fs"
-	"net/http"
-	"os"
 	"path"
-	"strings"
 
 	"github.com/GuyARoss/orbit/pkg/embedutils"
 	"github.com/GuyARoss/orbit/pkg/experiments"
 	"github.com/GuyARoss/orbit/pkg/jsparse"
-	"github.com/GuyARoss/orbit/pkg/log"
 )
 
+// JSWebWrapper supplies the browser entry code and the matching Go renderer.
+// The bundler imports the original default export as Page and supplies props.
 type JSWebWrapper interface {
-	Apply(jsparse.JSDocument) (map[string]jsparse.JSDocument, error)
-	Bundle(configuratorFile string, originalFilePath string) error
+	ClientEntry(page jsparse.JSDocument, bundleKey string) (string, error)
 	DoesSatisfyConstraints(jsparse.JSDocument) bool
-	RequiredBodyDOMElements(context.Context, *CacheDOMOpts) []string
+	RequiredBodyDOMElements() []string
 	HydrationFile() []embedutils.FileReader
-	Setup(context.Context, *BundleOpts) (*BundledResource, error)
 	Stats() *WrapStats
-	VerifyRequirements() error
 	Version() string
 	DocumentTag(string) string
 }
 
 type WrapStats struct {
-	WebVersion  string
-	Bundler     string
-	HTMLBodyTag string
+	WebVersion string
+	Bundler    string
 }
 
 type JSWebWrapperList []JSWebWrapper
@@ -51,90 +39,18 @@ func (j JSWebWrapperList) FindFirst(page jsparse.JSDocument) JSWebWrapper {
 			return r
 		}
 	}
-
 	return nil
 }
 
-func NewActiveMap(bundler *BaseBundler) JSWebWrapperList {
+func NewActiveMap() JSWebWrapperList {
+	var react JSWebWrapper = &ReactCSR{}
 	if experiments.GlobalExperimentalFeatures.PreferSSR {
-		return []JSWebWrapper{
-			NewReactHydrate(bundler),
-			&JavascriptWrap{
-				BaseBundler: bundler,
-			},
-		}
+		react = &ReactHydrate{}
 	}
-
-	return []JSWebWrapper{
-		NewReactCSR(bundler),
-		&JavascriptWrap{
-			BaseBundler: bundler,
-		},
-	}
+	return JSWebWrapperList{react, &JavascriptWrap{}}
 }
 
-func (l JSWebWrapperList) VerifyAll() error {
-	for _, w := range l {
-		err := w.VerifyRequirements()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type BaseWebWrapper struct {
-	WebDir string
-}
-
-type BundlerKey string
-
-const (
-	BundlerID BundlerKey = "bundlerID"
-)
-
-type BundlerMode string
-
-const (
-	ProductionBundle  BundlerMode = "production"
-	DevelopmentBundle BundlerMode = "development"
-)
-
-type BaseBundler struct {
-	Mode           BundlerMode
-	WebDir         string
-	PageOutputDir  string
-	NodeModulesDir string
-	Logger         log.Logger
-}
-
-type BundleOpts struct {
-	FileName  string
-	BundleKey string
-	Name      string
-}
-
-type BundleConfigurator struct {
-	// ConfiguratorPage represents a bundler setup file
-	Page     jsparse.JSDocument
-	FilePath string
-}
-
-type BundledResource struct {
-	Configurators          []BundleConfigurator
-	BundleOpFileDescriptor map[string]string
-}
-
-const (
-	BundlerModeKey string = "bundler-mode"
-)
-
-type CacheDOMOpts struct {
-	CacheDir  string
-	WebPrefix string
-}
-
-//go:embed embed/*
+//go:embed embed/javascript.go embed/react_*.go embed/*.pb.go
 var embedFiles embed.FS
 
 type embedFileReader struct {
@@ -142,55 +58,5 @@ type embedFileReader struct {
 }
 
 func (r *embedFileReader) Read() (fs.File, error) {
-	fpath := path.Join("embed", r.fileName)
-
-	return embedFiles.Open(fpath)
-}
-
-func (c *CacheDOMOpts) CacheWebRequest(uris []string) ([]string, error) {
-	final := make([]string, len(uris))
-	for i, f := range uris {
-		sum := md5.Sum([]byte(f))
-		hash := hex.EncodeToString(sum[:])
-
-		extensions := strings.Split(f, ".")
-		extension := extensions[len(extensions)-1]
-
-		filepath := fmt.Sprintf("%s/%s.%s", c.CacheDir, hash, extension)
-
-		_, err := os.Stat(filepath)
-
-		// file path exists
-		if err == nil {
-			final[i] = fmt.Sprintf("%s%s.%s", c.WebPrefix, hash, extension)
-			continue
-		}
-
-		// a local cached instance of the file does not exist so a request is
-		// made to the endpoint, then the response is saved to a file
-		if errors.Is(err, os.ErrNotExist) {
-			res, err := http.Get(f)
-			if err != nil {
-				final[i] = uris[i]
-				continue
-			}
-
-			outFile, err := os.Create(filepath)
-			if err != nil {
-				final[i] = uris[i]
-				continue
-			}
-
-			defer outFile.Close()
-			_, err = io.Copy(outFile, res.Body)
-			if err != nil {
-				final[i] = uris[i]
-				continue
-			}
-		}
-
-		final[i] = fmt.Sprintf("%s%s.%s", c.WebPrefix, hash, extension)
-	}
-
-	return final, nil
+	return embedFiles.Open(path.Join("embed", r.fileName))
 }

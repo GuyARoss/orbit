@@ -6,6 +6,7 @@ package webwrap
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/GuyARoss/orbit/pkg/jsparse/mock"
@@ -23,7 +24,7 @@ func TestApplyReact_Error(t *testing.T) {
 	r := &ReactCSR{}
 
 	for i, d := range tt {
-		_, err := r.Apply(d.doc)
+		_, err := r.ClientEntry(d.doc, "key")
 
 		if !errors.Is(err, d.err) {
 			t.Errorf("(%d) got incorrect error", i)
@@ -34,12 +35,12 @@ func TestApplyReact_Error(t *testing.T) {
 func TestApplyReact(t *testing.T) {
 	r := &ReactCSR{}
 
-	p, err := r.Apply(mock.NewMockJSDocument("Thing", "jsx", "test"))
+	p, err := r.ClientEntry(mock.NewMockJSDocument("Thing", "jsx", "test"), "key")
 	if err != nil {
 		t.Error("should not expect error during valid jsx parsing")
 	}
 
-	if p["normal"].Name() != "Thing" {
-		t.Errorf("expected name 'Thing' got '%s'", p["normal"].Name())
+	if !strings.Contains(p, "key_react_frame") || !strings.Contains(p, "ReactDOM.render") {
+		t.Errorf("unexpected React entry %s", p)
 	}
 }

@@ -14,51 +14,19 @@ import (
 	"github.com/GuyARoss/orbit/pkg/embedutils"
 )
 
-// GOLibFile is an implementation of the libout.LiboutFile
-// that represents a single golang generated file
+// GOLibFile is one generated Go source file.
 type GOLibFile struct {
 	PackageName string
 	Body        string
 }
 
-// Write writes the current golibfile to the provided path
-// this function will also create the file, if it does not exist.
+// Avoid spurious Go restarts when only one generated file changes.
 func (l *GOLibFile) Write(path string) error {
-	out := strings.Builder{}
-	out.WriteString(fmt.Sprintf("package %s\n\n", l.PackageName))
-	out.WriteString(l.Body)
-
-	if _, err := os.Stat(path); err != nil {
-		_, err := os.Create(path)
-		if err != nil {
-			return err
-		}
+	source := "package " + l.PackageName + "\n\n" + l.Body
+	if old, err := os.ReadFile(path); err == nil && string(old) == source {
+		return nil
 	}
-
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
-
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	err = f.Truncate(0)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(f, "%s", out.String())
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// GOLibOut is an implementation of the libout.Libout interface
-// which is an auto generated set of files that represent some bundling process.
-type GOLibout struct {
-	testFile embedutils.FileReader
-	httpFile embedutils.FileReader
+	return os.WriteFile(path, []byte(source), 0644)
 }
 
 type parsedGoFile struct {
@@ -66,185 +34,90 @@ type parsedGoFile struct {
 	Imports []string
 }
 
-func newParsedGoFile() *parsedGoFile {
-	return &parsedGoFile{
-		Body:    "",
-		Imports: make([]string, 0),
-	}
-}
-
 func (g *parsedGoFile) Serialize() string {
 	s := strings.Builder{}
 
-	s.WriteString("import (" + "\n")
+	s.WriteString("import (\n")
 	exist := make(map[string]bool)
 	for _, im := range g.Imports {
 		if exist[im] {
 			continue
 		}
 
-		s.WriteString(fmt.Sprintf(`	"%s"`, im) + "\n")
+		fmt.Fprintf(&s, "\t%q\n", im)
 		exist[im] = true
 	}
-	s.WriteString(")" + "\n")
+	s.WriteString(")\n")
 	s.WriteString(g.Body)
 
 	return s.String()
 }
 
-// MergeImports given a map of imports, merge imports merges the two together
-// while still retaining the order of the imports.
-func (g *parsedGoFile) MergeImports(imp []string) {
-	exist := make(map[string]bool)
-
-	for _, i := range imp {
-		if exist[i] {
-			continue
-		}
-		g.Imports = append(g.Imports, i)
-		exist[i] = true
-	}
-}
-
-func (g *parsedGoFile) MergeBody(body string) {
-	g.Body = g.Body + body
-}
-
 type goParser struct {
 	contextOfImport bool
 	imports         []string
-	softImports     map[string]bool
 }
 
 func (p *goParser) parseLine(line string) string {
-	// part of the write process includes applying a provided package name. To ensure
-	// that we do not have two package names, we skip over the line that contains one.
-	if strings.Contains(line, "package") {
+	trimmed := strings.TrimSpace(line)
+	switch {
+	case strings.HasPrefix(trimmed, "package "):
 		return ""
-	}
-
-	if strings.Contains(line, "import") {
-		if !strings.Contains(line, "(") {
-			imp := strings.Split(line, `"`)
-
-			if len(imp) > 1 {
-				if p.softImports[imp[1]] {
-					return ""
-				}
-
-				p.imports = append(p.imports, imp[1])
-				p.softImports[imp[1]] = true
+	case trimmed == "import (":
+		p.contextOfImport = true
+		return ""
+	case p.contextOfImport && trimmed == ")":
+		p.contextOfImport = false
+		return ""
+	case p.contextOfImport || strings.HasPrefix(trimmed, "import "):
+		if _, rest, ok := strings.Cut(trimmed, `"`); ok {
+			if name, _, ok := strings.Cut(rest, `"`); ok {
+				p.imports = append(p.imports, name)
 			}
-			return ""
-		} else {
-			p.contextOfImport = true
-			return ""
-		}
-	}
-
-	if p.contextOfImport {
-		if strings.Contains(line, ")") {
-			p.contextOfImport = false
-		}
-
-		imp := strings.Split(line, `"`)
-
-		if len(imp) > 1 {
-			if p.softImports[imp[1]] {
-				return ""
-			}
-			p.imports = append(p.imports, imp[1])
-			p.softImports[imp[1]] = true
 		}
 		return ""
+	default:
+		return line
 	}
-	return line
 }
 
 func parseFile(entry embedutils.FileReader) (*parsedGoFile, error) {
 	file, err := entry.Read()
-
 	if err != nil {
-		return &parsedGoFile{}, err
+		return nil, err
 	}
 	defer file.Close()
 
+	var p goParser
+	var out strings.Builder
 	scanner := bufio.NewScanner(file)
-	scanner.Split(bufio.ScanLines)
-
-	out := strings.Builder{}
-
-	p := &goParser{
-		imports:         make([]string, 0),
-		contextOfImport: false,
-		softImports:     make(map[string]bool),
-	}
-
 	for scanner.Scan() {
-		output := p.parseLine(scanner.Text())
-		if output == "" {
-			continue
+		if line := p.parseLine(scanner.Text()); line != "" {
+			out.WriteString(line)
+			out.WriteByte('\n')
 		}
-
-		out.WriteString(fmt.Sprintf("%s\n", output))
 	}
-
-	return &parsedGoFile{
-		Imports: p.imports,
-		Body:    out.String(),
-	}, nil
+	return &parsedGoFile{Imports: p.imports, Body: out.String()}, scanner.Err()
 }
 
-func (l *GOLibout) TestFile(packageName string) (LiboutFile, error) {
-	body, err := parseFile(l.testFile)
-	if err != nil {
-		return nil, err
+func (bg *BundleGroup) envFile() (*GOLibFile, error) {
+	var out strings.Builder
+	b := parsedGoFile{Imports: []string{"context"}}
+
+	// Collect each renderer once, in a stable order.
+	versions := make([]string, 0, len(bg.wrapDocRender))
+	for version := range bg.wrapDocRender {
+		versions = append(versions, version)
 	}
-
-	return &GOLibFile{
-		PackageName: packageName,
-		Body:        body.Serialize(),
-	}, nil
-}
-
-func (l *GOLibout) HTTPFile(packageName string) (LiboutFile, error) {
-	body, err := parseFile(l.httpFile)
-	if err != nil {
-		return nil, err
-	}
-
-	return &GOLibFile{
-		PackageName: packageName,
-		Body:        body.Serialize(),
-	}, nil
-}
-
-func (l *GOLibout) EnvFile(bg *BundleGroup) (LiboutFile, error) {
-	out := strings.Builder{}
-
-	b := newParsedGoFile()
-	b.Imports = append(b.Imports, "context")
-
-	sort.Sort(bg.pages)
-
-	for _, p := range bg.pages {
-		// since all of the the valid bundle names can only be referred to "pages"
-		// we ensure that page does not already exist on the string
-		if !strings.Contains(p.name, "Page") {
-			p.name = fmt.Sprintf("%sPage", p.name)
-		}
-
-		p.name = fmt.Sprintf("%s%s", strings.ToUpper(string(p.name[0])), p.name[1:])
-	}
-
-	for _, v := range bg.wrapDocRender {
-		for _, f := range v {
+	sort.Strings(versions)
+	for _, version := range versions {
+		for _, f := range bg.wrapDocRender[version] {
 			str, err := parseFile(f)
 			if err != nil {
 				return nil, err
 			}
-			b.MergeImports(str.Imports)
-			b.MergeBody(str.Body)
+			b.Imports = append(b.Imports, str.Imports...)
+			b.Body += str.Body
 		}
 	}
 
@@ -252,13 +125,7 @@ func (l *GOLibout) EnvFile(bg *BundleGroup) (LiboutFile, error) {
 	out.WriteString("var staticResourceMap = map[PageRender]bool{\n")
 
 	for _, p := range bg.pages {
-		staticResourceStr := "false"
-		if p.isStaticResource {
-			staticResourceStr = "true"
-		}
-
-		out.WriteString(fmt.Sprintf("	%s: %s,", p.name, staticResourceStr))
-		out.WriteString("\n")
+		fmt.Fprintf(&out, "\t%s: %t,\n", p.name, p.isStaticResource)
 	}
 
 	out.WriteString("}\n")
@@ -268,14 +135,7 @@ func (l *GOLibout) EnvFile(bg *BundleGroup) (LiboutFile, error) {
 
 	out.WriteString("var wrapDocRender = map[PageRender]*DocumentRenderer{\n")
 	for _, p := range bg.pages {
-		// since all of the the valid bundle names can only be refereed to "pages"
-		// we ensure that page does not already exist on the string
-		if !strings.Contains(p.name, "Page") {
-			p.name = fmt.Sprintf("%sPage", p.name)
-		}
-
-		out.WriteString(fmt.Sprintf(`	%s: {fn: %s, version: "%s"},`, p.name, p.wrapVersion, p.wrapVersion))
-		out.WriteString("\n")
+		fmt.Fprintf(&out, "\t%s: {fn: %s, version: %q},\n", p.name, p.wrapVersion, p.wrapVersion)
 	}
 	out.WriteString("}\n")
 
@@ -285,50 +145,38 @@ type DocumentRenderer struct {
 	version string
 }`)
 
-	if len(bg.BaseBundleOut) > 0 {
-		out.WriteString("\n")
-		out.WriteString(fmt.Sprintf(`var bundleDir string = "%s"`, bg.BaseBundleOut))
-		out.WriteString("\n")
-	}
-
-	if len(bg.PublicDir) > 0 {
-		out.WriteString("\n")
-		out.WriteString(fmt.Sprintf(`var publicDir string = "%s"`, bg.PublicDir))
-		out.WriteString("\n")
-	}
-
-	out.WriteString(fmt.Sprintf(`var hotReloadPort int = %d`, bg.HotReloadPort))
-	out.WriteString("\n")
+	fmt.Fprintf(&out, "\nvar bundleDir string = %q\n", bg.BaseBundleOut)
+	fmt.Fprintf(&out, "\nvar publicDir string = %q\n", bg.PublicDir)
+	fmt.Fprintf(&out, "var hotReloadPort int = %d\n", bg.HotReloadPort)
 
 	out.WriteString("type PageRender string\n\n")
-
-	for idx, p := range bg.pages {
-		if idx == 0 {
-			out.WriteString("const ( \n")
+	if len(bg.pages) > 0 {
+		out.WriteString("const ( \n")
+		for _, p := range bg.pages {
+			fmt.Fprintf(&out, "\t// orbit:page %s\n\t%s PageRender = %q\n", p.filePath, p.name, p.bundleKey)
 		}
-
-		out.WriteString(fmt.Sprintf("	// orbit:page %s", p.filePath) + "\n")
-		out.WriteString(fmt.Sprintf(`	%s PageRender = "%s"`, p.name, p.bundleKey) + "\n")
-
-		if idx == len(bg.pages)-1 {
-			out.WriteString(")\n")
-		}
+		out.WriteString(")\n")
 	}
 
+	// Page keys are stable across edits. Only production URLs need a cache
+	// version because the generated file server sends immutable headers.
+	out.WriteString("\nvar scriptVersion = map[string]string{\n")
+	for _, p := range bg.pages {
+		if p.contentHash != "" {
+			fmt.Fprintf(&out, "\t%q: %q,\n", p.bundleKey, "?v="+p.contentHash)
+		}
+	}
+	out.WriteString("}\n")
 	out.WriteString("\nvar pageDependencies = map[PageRender][]string{\n")
 
 	for _, p := range bg.pages {
-		out.WriteString(fmt.Sprintf(`	%s: {`, p.name))
-		for _, s := range bg.componentBodyMap[p.wrapVersion] {
-			out.WriteString(fmt.Sprintf("`%s`,", s))
-			out.WriteString("\n")
+		fmt.Fprintf(&out, "\t%s: {", p.name)
+		for _, element := range bg.componentBodyMap[p.wrapVersion] {
+			fmt.Fprintf(&out, "`%s`,\n", element)
 		}
-		out.WriteString("},")
-		out.WriteString("\n")
+		out.WriteString("},\n")
 	}
-
-	out.WriteString("}")
-	out.WriteString("\n")
+	out.WriteString("}\n")
 
 	out.WriteString(`
 	
@@ -355,23 +203,16 @@ const (
 		out.WriteString("var CurrentDevMode BundleMode = DevBundleMode")
 	}
 
-	if len(bg.routeTable) > 0 {
-		out.WriteString("\nvar routeTable = map[PageRender]string{\n")
-		for k, v := range bg.routeTable {
-			out.WriteString(fmt.Sprintf(`%s: "%s",`, k, v))
+	out.WriteString("\nvar routeTable = map[PageRender]string{\n")
+	for _, p := range bg.pages {
+		if route, ok := bg.routeTable[p.name]; ok {
+			fmt.Fprintf(&out, "\t%s: %q,\n", p.name, route)
 		}
-		out.WriteString("}")
 	}
+	out.WriteString("}")
 
 	return &GOLibFile{
 		PackageName: bg.PackageName,
 		Body:        out.String(),
 	}, nil
-}
-
-func NewGOLibout(testFile embedutils.FileReader, httpFile embedutils.FileReader) Libout {
-	return &GOLibout{
-		testFile: testFile,
-		httpFile: httpFile,
-	}
 }

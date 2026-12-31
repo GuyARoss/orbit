@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -53,16 +53,12 @@ func (s *htmlDoc) merge(doc *htmlDoc) *htmlDoc {
 	return s
 }
 
-// parseStaticDocument attempts to find the specified document and return it as a string
-func parseStaticDocument(path string) (string, error) {
-	_, err := os.Stat(path)
-	if !os.IsNotExist(err) {
-		f, _ := ioutil.ReadFile(path)
-
-		return string(f), nil
+func readStaticPage(page PageRender) ([]byte, bool) {
+	if !staticResourceMap[page] {
+		return nil, false
 	}
-
-	return "", fmt.Errorf("static document does not exist for '%s'", publicDir)
+	data, err := os.ReadFile(filepath.Join(bundleDir, string(page)))
+	return data, err == nil
 }
 
 // build buildHTMLPages creates the htmldocument given data for orbits manifest and the page's
@@ -70,29 +66,25 @@ func buildHTMLPages(data []byte, pages ...PageRender) *htmlDoc {
 	body := make([]string, 0)
 	head := make([]string, 0)
 	isWrapped := make(map[string]bool)
+	var livePages []PageRender
 
 	for _, p := range pages {
-		// if the page is of static origin, we first check to see if it exists on the file system
-		// if it does, it will be applied to the current html document, rather than returned directly
-		// this is to support the usage of static html within micro-frontends
-		if staticResourceMap[p] {
-			staticDocument, err := parseStaticDocument(fmt.Sprintf("%s%c%s", http.Dir(bundleDir), os.PathSeparator, p))
-			if err == nil {
-				body = append(body, innerHTML(string(staticDocument), "<body>", "</body>"))
-				head = append(head, innerHTML(string(staticDocument), "<head>", "</head>"))
-				continue
-			}
+		// Merge pre-rendered pages into the shared document for micro-frontends.
+		if data, ok := readStaticPage(p); ok {
+			html := string(data)
+			body = append(body, innerHTML(html, "<body>", "</body>"))
+			head = append(head, innerHTML(html, "<head>", "</head>"))
+			continue
 		}
 
 		// wrapping page content should only happen once as it just creates
 		// the requirements for the specific web wrapper to work correctly
+		livePages = append(livePages, p)
 		pv := wrapDocRender[p]
 		if pv != nil && !isWrapped[pv.version] {
 			isWrapped[pv.version] = true
 
-			for _, b := range pageDependencies[p] {
-				head = append(head, b)
-			}
+			head = append(head, pageDependencies[p]...)
 		}
 	}
 
@@ -102,7 +94,8 @@ func buildHTMLPages(data []byte, pages ...PageRender) *htmlDoc {
 	}
 
 	ctx := context.Background()
-	for _, p := range pages {
+	// Static pages already supplied both their markup and their styles.
+	for _, p := range livePages {
 		if op := wrapDocRender[p]; op != nil {
 			html, ctx = op.fn(ctx, string(p), data, html)
 		}
@@ -227,33 +220,12 @@ func (s *Serve) HandleFunc(path string, handler func(c *Request)) {
 			}
 		}
 
-		renderPage := func(page PageRender, data interface{}) {
-			if staticResourceMap[page] {
-				if staticDocument, err := parseStaticDocument(fmt.Sprintf("%s%c%s", http.Dir(bundleDir), os.PathSeparator, page)); err == nil {
-					rw.Write([]byte(staticDocument))
+		renderPages := func(data interface{}, pages ...PageRender) {
+			if len(pages) == 1 {
+				if html, ok := readStaticPage(pages[0]); ok {
+					rw.Write(html)
 					return
 				}
-			}
-
-			d, err := json.Marshal(data)
-			if err != nil {
-				rw.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-
-			doc := buildHTMLPages(d, page)
-			doc.merge(s.doc)
-
-			rw.WriteHeader(http.StatusOK)
-			rw.Write([]byte(doc.render()))
-		}
-
-		renderPages := func(data interface{}, pages ...PageRender) {
-			// renderPage (single) has some optimizations for micro-frontends
-			// that should be preferred over the generalized method
-			if len(pages) == 1 {
-				renderPage(pages[0], data)
-				return
 			}
 
 			d, err := json.Marshal(data)
@@ -270,7 +242,7 @@ func (s *Serve) HandleFunc(path string, handler func(c *Request)) {
 		}
 
 		ctx := &Request{
-			RenderPage:  renderPage,
+			RenderPage:  func(page PageRender, data interface{}) { renderPages(data, page) },
 			RenderPages: renderPages,
 			Request:     r,
 			Response:    rw,
@@ -306,8 +278,7 @@ func (w *gzipResponseWriter) Write(b []byte) (int, error) {
 func (s *Serve) setupMuxRequirements() *Serve {
 	pool := sync.Pool{
 		New: func() interface{} {
-			w := gzip.NewWriter(ioutil.Discard)
-			return w
+			return gzip.NewWriter(io.Discard)
 		},
 	}
 
@@ -342,14 +313,16 @@ func (s *Serve) setupMuxRequirements() *Serve {
 // Serve returns the mux server
 func (s *Serve) Serve() MuxHandler {
 	// rebind data from the route table
-	for k, v := range routeTable {
-		s.HandleFunc(v, func(c *Request) {
+	for page, path := range routeTable {
+		// Go modules targeting versions before 1.22 share the loop variable.
+		page := page
+		s.HandleFunc(path, func(c *Request) {
 			props := make(map[string]interface{})
-			if s.pagePropHandlers[k] != nil {
-				props = s.pagePropHandlers[k]()
+			if s.pagePropHandlers[page] != nil {
+				props = s.pagePropHandlers[page]()
 			}
 
-			c.RenderPage(k, props)
+			c.RenderPage(page, props)
 		})
 	}
 
@@ -357,16 +330,9 @@ func (s *Serve) Serve() MuxHandler {
 }
 
 func setupDoc() *htmlDoc {
-	html := ""
-
-	_, err := os.Stat(publicDir)
-	if !os.IsNotExist(err) {
-		// invalid files should already be skipped, besides that, an empty []byte should suffice.
-		data, _ := ioutil.ReadFile(publicDir)
-		html = string(data)
-	}
-
-	return defaultHTMLDoc(html)
+	// The public template is optional.
+	data, _ := os.ReadFile(publicDir)
+	return defaultHTMLDoc(string(data))
 }
 
 func New() (*Serve, error) {

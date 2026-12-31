@@ -1,9 +1,24 @@
-<!DOCTYPE html>
-<html>
-    <head>
-        <title>$title</title>
-        <link rel="stylesheet" type="text/css" href="./styles/styles.css">
-    </head>
-    <body>
-    </body>
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>$title</title>
+    <meta name="description" content="$description">
+    <link rel="icon" href="data:,">
+    <link rel="preload" href="./assets/inter.woff2" as="font" type="font/woff2" crossorigin>
+    <script>
+        document.documentElement.classList.add("js")
+        try {
+            const theme = localStorage.getItem("orbit-theme")
+            if (theme === "dark" || (!theme && matchMedia("(prefers-color-scheme: dark)").matches)) {
+                document.documentElement.dataset.theme = "dark"
+            }
+        } catch {}
+    </script>
+    <link rel="stylesheet" href="./styles/styles.css">
+    <script defer src="./assets/search.js"></script>
+    <script defer src="./site.js"></script>
+</head>
+<body></body>
 </html>

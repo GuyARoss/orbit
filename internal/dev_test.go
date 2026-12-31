@@ -7,29 +7,24 @@ package internal
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
-	liboutmock "github.com/GuyARoss/orbit/internal/libout/mock"
+	"github.com/GuyARoss/orbit/internal/srcpack"
 	srcpackmock "github.com/GuyARoss/orbit/internal/srcpack/mock"
-	allocatedstack "github.com/GuyARoss/orbit/pkg/allocated_stack"
 	hotreloadmock "github.com/GuyARoss/orbit/pkg/hotreload/mock"
 	"github.com/GuyARoss/orbit/pkg/jsparse"
 	"github.com/GuyARoss/orbit/pkg/jsparse/mock"
-
-	"github.com/GuyARoss/orbit/internal/srcpack"
-	"github.com/GuyARoss/orbit/pkg/log"
 )
 
 func TestProcessChangeRequest_TooRecentlyProcessed(t *testing.T) {
 	fn := "this_was_recently_processed.txt"
 
 	s := devSession{
-		ChangeRequest: &changeRequest{
-			LastProcessedAt: time.Now(),
-			LastFileName:    fn,
-			changeRequests:  allocatedstack.New(1),
-		},
+		lastBuild:   time.Now(),
+		lastFile:    fn,
 		SessionOpts: &SessionOpts{},
 	}
 
@@ -38,7 +33,6 @@ func TestProcessChangeRequest_TooRecentlyProcessed(t *testing.T) {
 	})
 
 	if err == nil {
-		fmt.Println("err name", err)
 		t.Errorf("expected err file too recently processed")
 	}
 }
@@ -47,20 +41,9 @@ func TestDoChangeRequest_DirectFile(t *testing.T) {
 	fn := "direct_file_thing"
 	comp := &srcpackmock.MockPackedComponent{
 		FilePath: "./test/",
-		Depends: []*jsparse.ImportDependency{
-			{
-				FinalStatement: `import React from '../react.js'`,
-				InitialPath:    "./test/react.js",
-				Type:           jsparse.LocalImportType,
-			},
-		},
+		Depends:  []string{"./test/react.js"},
 	}
 	s := devSession{
-		ChangeRequest: &changeRequest{
-			LastProcessedAt: time.Now(),
-			LastFileName:    "",
-			changeRequests:  allocatedstack.New(1),
-		},
 		SessionOpts: &SessionOpts{
 			BuildOpts: &BuildOpts{},
 		},
@@ -76,7 +59,6 @@ func TestDoChangeRequest_DirectFile(t *testing.T) {
 	err := s.DoFileChangeRequest(fn, &ChangeRequestOpts{
 		SafeFileTimeout: time.Hour * 2,
 		HotReload:       hotReloader,
-		Hook:            srcpack.NewSyncHook(log.NewEmptyLogger()),
 		Parser: &mock.MockJSParser{
 			ParseDocument: jsparse.NewEmptyDocument(),
 			Err:           nil,
@@ -108,21 +90,10 @@ func TestDoChangeRequest_IndirectFile(t *testing.T) {
 
 	comp := &srcpackmock.MockPackedComponent{
 		FilePath: "./test/",
-		Depends: []*jsparse.ImportDependency{
-			{
-				FinalStatement: `import React from '../react.js'`,
-				InitialPath:    "./test/react.js",
-				Type:           jsparse.LocalImportType,
-			},
-		},
+		Depends:  []string{"./test/react.js"},
 	}
 
 	s := devSession{
-		ChangeRequest: &changeRequest{
-			LastProcessedAt: time.Now(),
-			LastFileName:    "",
-			changeRequests:  allocatedstack.New(1),
-		},
 		SessionOpts: &SessionOpts{
 			BuildOpts: &BuildOpts{},
 		},
@@ -141,7 +112,6 @@ func TestDoChangeRequest_IndirectFile(t *testing.T) {
 	err := s.DoFileChangeRequest(fn, &ChangeRequestOpts{
 		SafeFileTimeout: time.Hour * 2,
 		HotReload:       hotReloader,
-		Hook:            srcpack.NewSyncHook(log.NewEmptyLogger()),
 		Parser: &mock.MockJSParser{
 			ParseDocument: jsparse.NewDocument("./test", "react.jsx"),
 			Err:           nil,
@@ -165,51 +135,26 @@ func TestDoChangeRequest_IndirectFile(t *testing.T) {
 	}
 }
 
-type mockPacker struct {
-	components []srcpack.Component
-	failPack   bool
-}
-
-func (m *mockPacker) PackMany(pages []string) (srcpack.PackedComponentList, error) {
-	if m.failPack {
-		return nil, fmt.Errorf("error")
-	}
-	return nil, nil
-}
-func (m *mockPacker) PackSingle(logger log.Logger, file string) (srcpack.PackComponent, error) {
-	if m.failPack {
-		return nil, fmt.Errorf("error")
-	}
-	return &m.components[0], nil
-}
-func (m *mockPacker) ReattachLogger(logger log.Logger) srcpack.Packer { return nil }
-
 func TestDoChangeRequest_UnknownPage(t *testing.T) {
-	fn := "/pages/filename.jsx"
+	fn := "pages/filename.jsx"
 
 	s := devSession{
-		ChangeRequest: &changeRequest{
-			LastProcessedAt: time.Now(),
-			LastFileName:    "",
-			changeRequests:  allocatedstack.New(1),
-		},
 		SessionOpts: &SessionOpts{
-			BuildOpts: &BuildOpts{},
+			BuildOpts: &BuildOpts{OutDir: t.TempDir(), PackageName: "orbitgen"},
 		},
 		RootComponents: map[string]srcpack.PackComponent{},
 		SourceMap:      map[string][]string{},
-		packer: &mockPacker{
-			components: []srcpack.Component{
-				{},
-			},
+		packPage: func(path string) (srcpack.PackComponent, error) {
+			return &srcpackmock.MockPackedComponent{FilePath: path, RealName: "Test"}, nil
 		},
-		libout: &liboutmock.MockBundleWriter{},
+	}
+	if err := os.Mkdir(filepath.Join(s.OutDir, s.PackageName), 0755); err != nil {
+		t.Fatal(err)
 	}
 	hotReloader := &hotreloadmock.MockHotReload{}
 	err := s.DoFileChangeRequest(fn, &ChangeRequestOpts{
 		SafeFileTimeout: time.Hour * 2,
 		HotReload:       hotReloader,
-		Hook:            srcpack.NewSyncHook(log.NewEmptyLogger()),
 		Parser: &mock.MockJSParser{
 			ParseDocument: jsparse.NewEmptyDocument(),
 			Err:           nil,
@@ -225,85 +170,56 @@ func TestDoChangeRequest_UnknownPage(t *testing.T) {
 	}
 }
 
-func TestDoBundleChangeRequest(t *testing.T) {
-	bundle := "test_bundle"
-	comp := &srcpackmock.MockPackedComponent{
-		FilePath: "./test/",
-		Key:      bundle,
-		Depends: []*jsparse.ImportDependency{
-			{
-				FinalStatement: `import React from '../react.js'`,
-				InitialPath:    "./test/react.js",
-				Type:           jsparse.LocalImportType,
-			},
-		},
+func TestNavigationRebuildsOnlyStalePages(t *testing.T) {
+	page := &srcpackmock.MockPackedComponent{
+		Key: "bundle", FilePath: "view.js", Depends: []string{"shared.js"},
 	}
-
 	s := devSession{
-		ChangeRequest: &changeRequest{
-			LastProcessedAt: time.Now(),
-			LastFileName:    "",
-			changeRequests:  allocatedstack.New(1),
-		},
-		SessionOpts: &SessionOpts{
-			BuildOpts: &BuildOpts{},
-		},
-		RootComponents: map[string]srcpack.PackComponent{
-			"test": comp,
-		},
-		SourceMap: map[string][]string{},
-		packer: &mockPacker{
-			components: []srcpack.Component{
-				{},
-			},
-		},
-		libout: &liboutmock.MockBundleWriter{},
+		SessionOpts:    &SessionOpts{BuildOpts: &BuildOpts{}},
+		RootComponents: srcpack.PackComponentFileMap{"view.js": page},
+		SourceMap:      srcpack.PackedComponentList{page}.SourceMap(),
+		dirty:          make(map[string]bool),
 	}
-	hotReloader := &hotreloadmock.MockHotReload{}
-	err := s.DoBundleKeyChangeRequest(bundle, &ChangeRequestOpts{
-		SafeFileTimeout: time.Hour * 2,
-		HotReload:       hotReloader,
-		Hook:            srcpack.NewSyncHook(log.NewEmptyLogger()),
-		Parser: &mock.MockJSParser{
-			ParseDocument: jsparse.NewEmptyDocument(),
-			Err:           nil,
-		},
-	})
-
-	if err != nil {
-		t.Errorf("error should not have been thrown during processing of an unknown page")
+	hr := &hotreloadmock.MockHotReload{}
+	opts := &ChangeRequestOpts{HotReload: hr}
+	visit := func(wantReload bool) {
+		t.Helper()
+		page.WasRepacked, hr.DidReload = false, false
+		if err := s.DoBundleKeyChangeRequest(page.Key, opts); err != nil {
+			t.Fatal(err)
+		}
+		if page.WasRepacked != wantReload || hr.DidReload != wantReload {
+			t.Fatalf("rebuilt=%t, reloaded=%t, want both %t", page.WasRepacked, hr.DidReload, wantReload)
+		}
 	}
-
-	if len(s.RootComponents) != 1 {
-		t.Errorf("page was not correctly identified")
+	visit(false)
+	for _, edit := range []string{"view.js", "shared.js"} {
+		if err := s.DoFileChangeRequest(edit, opts); err != nil {
+			t.Fatal(err)
+		}
+		if page.WasRepacked || hr.DidReload {
+			t.Fatal("inactive page refreshed immediately")
+		}
+		visit(true)
+		visit(false)
 	}
 }
 
 func TestUnknownPageError(t *testing.T) {
-	fn := "/pages/filename.jsx"
+	fn := "pages/filename.jsx"
 
 	s := devSession{
-		ChangeRequest: &changeRequest{
-			LastProcessedAt: time.Now(),
-			LastFileName:    "",
-			changeRequests:  allocatedstack.New(1),
-		},
-		SessionOpts:    &SessionOpts{},
+		SessionOpts:    &SessionOpts{BuildOpts: &BuildOpts{}},
 		RootComponents: map[string]srcpack.PackComponent{},
 		SourceMap:      map[string][]string{},
-		packer: &mockPacker{
-			failPack: true,
-			components: []srcpack.Component{
-				{},
-			},
+		packPage: func(path string) (srcpack.PackComponent, error) {
+			return nil, fmt.Errorf("failed to pack %s", path)
 		},
-		libout: &liboutmock.MockBundleWriter{},
 	}
 	hotReloader := &hotreloadmock.MockHotReload{}
 	err := s.DoFileChangeRequest(fn, &ChangeRequestOpts{
 		SafeFileTimeout: time.Hour * 2,
 		HotReload:       hotReloader,
-		Hook:            srcpack.NewSyncHook(log.NewEmptyLogger()),
 		Parser: &mock.MockJSParser{
 			ParseDocument: jsparse.NewEmptyDocument(),
 			Err:           nil,

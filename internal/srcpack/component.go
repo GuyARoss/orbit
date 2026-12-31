@@ -7,19 +7,21 @@ package srcpack
 import (
 	"context"
 	"errors"
-	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/GuyARoss/orbit/pkg/jsparse"
 	"github.com/GuyARoss/orbit/pkg/webwrap"
+	"github.com/evanw/esbuild/pkg/api"
 )
 
 type PackComponent interface {
 	Repack() error
-	RepackForWaitGroup(wg *sync.WaitGroup) error
+	Dispose()
 	OriginalFilePath() string
-	Dependencies() []*jsparse.ImportDependency
+	Dependencies() []string
 	BundleKey() string
+	ContentHash() string
 	Name() string
 	WebWrapper() webwrap.JSWebWrapper
 	IsStaticResource() bool
@@ -29,203 +31,124 @@ type PackComponent interface {
 // component that has been successfully ran, and output from a packing method.
 // a component represents a source file that has a valid parser
 type Component struct {
-	WebDir           string
-	JsParser         jsparse.JSParser
 	webWrapper       webwrap.JSWebWrapper
 	bundleKey        string
-	dependencies     []*jsparse.ImportDependency
+	contentHash      string
+	dependencies     []string
 	originalFilePath string
+	webDir           string
 	name             string
-	m                *sync.Mutex
-	isStaticResource bool
+	m                sync.Mutex
+	buildContext     api.BuildContext
+	options          BundleOptions
 	document         jsparse.JSDocument
 }
 
 // NewComponentOpts options for creating a new component
 type NewComponentOpts struct {
-	FilePath            string
-	WebDir              string
-	DefaultKey          string
-	JSParser            jsparse.JSParser
-	JSWebWrappers       webwrap.JSWebWrapperList
-	SkipFirstPassBundle bool
+	FilePath      string
+	WebDir        string
+	DefaultKey    string
+	JSParser      jsparse.JSParser
+	JSWebWrappers webwrap.JSWebWrapperList
+	BundleOptions BundleOptions
 }
 
 var ErrInvalidComponentType = errors.New("invalid component type")
-var ErrInvalidPageName = errors.New("invalid page name")
 var ErrComponentNotExported = errors.New("component not exported")
 var ErrParserError = errors.New("page can not be parsed")
 
 // NewComponent creates a new component that represents a packaged & bundled web component
 func NewComponent(ctx context.Context, opts *NewComponentOpts) (PackComponent, error) {
-	initPage, err := opts.JSParser.Parse(opts.FilePath, opts.WebDir)
-	if initPage == nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	page, err := opts.JSParser.Parse(opts.FilePath, opts.WebDir)
+	if err != nil {
+		return nil, err
+	}
+	if page == nil {
 		return nil, ErrParserError
 	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	if initPage.DefaultExport() == nil || initPage.DefaultExport().Name == "" {
+	if page.DefaultExport() == nil || page.DefaultExport().Name == "" {
 		return nil, ErrComponentNotExported
 	}
-
-	// we attempt to find the first web wrapper that satisfies the extension requirements
-	// this same js wrapper will be used when we go to repack.
-	wrapMethod := opts.JSWebWrappers.FindFirst(initPage)
-
-	if wrapMethod == nil {
+	wrapper := opts.JSWebWrappers.FindFirst(page)
+	if wrapper == nil {
 		return nil, ErrInvalidComponentType
 	}
-
-	if err := wrapMethod.VerifyRequirements(); err != nil {
-		return nil, err
+	key := opts.DefaultKey
+	if key == "" {
+		key = page.Key()
 	}
-
-	bundleKey := opts.DefaultKey
-	if bundleKey == "" {
-		bundleKey = initPage.Key()
-	}
-
-	resource, err := wrapMethod.Setup(ctx, &webwrap.BundleOpts{
-		FileName:  opts.FilePath,
-		BundleKey: bundleKey,
-		Name:      initPage.Name(),
-	})
-
-	if err != nil {
-		return nil, err
-	}
-
-	wrapAppliedPages, err := wrapMethod.Apply(initPage.Clone())
-	if err != nil {
-		return nil, err
-	}
-
-	for bundleOp, filePath := range resource.BundleOpFileDescriptor {
-		_, err = os.Stat(filePath)
-		// this addresses a performance issue that resulted in slow startup times for bundles that already existed.
-		// this bundle process can be skipped during the initial startup of the application as long as stale bundle data exists.
-		if !opts.SkipFirstPassBundle || errors.Is(err, os.ErrNotExist) {
-			bundlePageErr := wrapAppliedPages[bundleOp].WriteFile(filePath)
-			if bundlePageErr != nil {
-				return nil, bundlePageErr
-			}
-		}
-	}
-
-	for _, r := range resource.Configurators {
-		configErr := r.Page.WriteFile(r.FilePath)
-		if configErr != nil {
-			return nil, configErr
-		}
-
-		bundleErr := wrapMethod.Bundle(r.FilePath, opts.FilePath)
-		if bundleErr != nil {
-			return nil, bundleErr
-		}
-	}
-
-	return &Component{
-		name:             initPage.Name(),
-		bundleKey:        bundleKey,
-		dependencies:     initPage.Imports(),
+	c := &Component{
+		name:             page.Name(),
+		bundleKey:        key,
+		webWrapper:       wrapper,
 		originalFilePath: opts.FilePath,
-		m:                &sync.Mutex{},
-		webWrapper:       wrapMethod,
-		JsParser:         opts.JSParser,
-		WebDir:           opts.WebDir,
-		isStaticResource: len(initPage.DefaultExport().Args) == 0,
-		document:         initPage,
-	}, nil
+		webDir:           opts.WebDir,
+		document:         page,
+		options:          opts.BundleOptions,
+	}
+	if err := c.Repack(); err != nil {
+		c.Dispose()
+		return nil, err
+	}
+	return c, nil
 }
 
 func (s *Component) JsDocument() jsparse.JSDocument { return s.document }
 
-func (s *Component) IsStaticResource() bool { return s.isStaticResource }
-
-// Repack repacks a component following the following processes
-//   - parses the provided filepath with the the components jsparser
-//   - reapplies the component web wrapper
-//   - bundles the component
-func (s *Component) Repack() error {
-	// parse the original javascript page, provided our javascript parser.
-	// we later mutate this page to apply the rest of the required web wrapper
-	page, err := s.JsParser.Parse(s.originalFilePath, s.WebDir)
-	if err != nil {
-		return err
-	}
-
-	if page.Name() == "" {
-		return ErrInvalidPageName
-	}
-
-	if err := s.webWrapper.VerifyRequirements(); err != nil {
-		return err
-	}
-
-	// apply the necessary requirements for the web framework to the original page
-	pages, err := s.webWrapper.Apply(page)
-	if err != nil {
-		return err
-	}
-
-	resource, err := s.webWrapper.Setup(context.TODO(), &webwrap.BundleOpts{
-		FileName:  s.originalFilePath,
-		BundleKey: s.BundleKey(),
-		Name:      page.Name(),
-	})
-
-	if err != nil {
-		return err
-	}
-
-	s.m.Lock()
-	for opt, filePath := range resource.BundleOpFileDescriptor {
-		err = pages[opt].WriteFile(filePath)
-		if err != nil {
-			return err
-		}
-	}
-
-	for _, b := range resource.Configurators {
-		err = b.Page.WriteFile(b.FilePath)
-		if err != nil {
-			return err
-		}
-
-		err = s.webWrapper.Bundle(b.FilePath, s.originalFilePath)
-		if err != nil {
-			return err
-		}
-	}
-
-	s.m.Unlock()
-
-	return nil
+// Only the React SSR renderer writes static HTML. Watched pages must use
+// the live scripts even if a previous build left an HTML file on disk.
+func (s *Component) IsStaticResource() bool {
+	_, ssr := s.webWrapper.(*webwrap.ReactHydrate)
+	return ssr && !s.options.Incremental && len(s.document.DefaultExport().Args) == 0
 }
 
-// RepackForWaitGroup given a wait group, repacks the component using the underlying "Repack" method.
-func (s *Component) RepackForWaitGroup(wg *sync.WaitGroup) error {
-	err := s.Repack()
-
+// Repack reuses the page's esbuild context. The entry imports the page by
+// filename, so edits to the source do not require regenerating the wrapper.
+func (s *Component) Repack() error {
+	s.m.Lock()
+	defer s.m.Unlock()
+	if s.buildContext != nil {
+		return s.writeBundle(s.buildContext.Rebuild())
+	}
+	entry, err := s.webWrapper.ClientEntry(s.document, s.bundleKey)
 	if err != nil {
 		return err
 	}
+	return s.bundle(entry)
+}
 
-	wg.Done()
-	return nil
+func (s *Component) Dispose() {
+	s.m.Lock()
+	defer s.m.Unlock()
+	if s.buildContext != nil {
+		s.buildContext.Dispose()
+		s.buildContext = nil
+	}
 }
 
 // OriginalFilePath returns the original file path on the component
 func (s *Component) OriginalFilePath() string { return s.originalFilePath }
 
 // Dependencies returns the dependencies on the component
-func (s *Component) Dependencies() []*jsparse.ImportDependency { return s.dependencies }
+func (s *Component) Dependencies() []string {
+	s.m.Lock()
+	defer s.m.Unlock()
+	return s.dependencies
+}
 
 // BundleKey returns the bundle key for the packed component
 func (s *Component) BundleKey() string { return s.bundleKey }
+
+// ContentHash changes when the production script (including its CSS) changes.
+func (s *Component) ContentHash() string {
+	s.m.Lock()
+	defer s.m.Unlock()
+	return s.contentHash
+}
 
 // Name returns the name of the component
 func (s *Component) Name() string { return s.name }
@@ -233,28 +156,12 @@ func (s *Component) Name() string { return s.name }
 // WebWrapper returns the instance of the webwrapper applied to the component
 func (s *Component) WebWrapper() webwrap.JSWebWrapper { return s.webWrapper }
 
-// parsePath is a utility that verifies that the provided path is of a valid structure
-func parsePath(p string) string {
-	skip := 0
-	for _, c := range p {
-		if c == '.' || c == '/' {
-			skip += 1
-			continue
-		}
-
-		break
-	}
-	return p[skip:]
-}
-
 type PackComponentFileMap map[string]PackComponent
 
-// Find finds the provided key if one exists
 func (m PackComponentFileMap) Find(key string) PackComponent {
-	return m[parsePath(key)]
+	return m[filepath.Clean(key)]
 }
 
-// Find finds and returns the the first component with provided bundle key
 func (m PackComponentFileMap) FindBundleKey(key string) PackComponent {
 	for _, c := range m {
 		if c.BundleKey() == key {
@@ -266,5 +173,5 @@ func (m PackComponentFileMap) FindBundleKey(key string) PackComponent {
 }
 
 func (m PackComponentFileMap) Set(component PackComponent) {
-	m[parsePath(component.OriginalFilePath())] = component
+	m[filepath.Clean(component.OriginalFilePath())] = component
 }

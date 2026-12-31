@@ -20,3 +20,5 @@ __pycache__
 .pytest_cache
 
 /examples/spa/dist
+
+venv

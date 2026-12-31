@@ -7,23 +7,17 @@ package internal
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/GuyARoss/orbit/internal/assets"
-	"github.com/GuyARoss/orbit/internal/libout"
 	"github.com/GuyARoss/orbit/internal/srcpack"
-	allocatedstack "github.com/GuyARoss/orbit/pkg/allocated_stack"
 	dependtree "github.com/GuyARoss/orbit/pkg/depend_tree"
-	"github.com/GuyARoss/orbit/pkg/fsutils"
 	"github.com/GuyARoss/orbit/pkg/hotreload"
 	"github.com/GuyARoss/orbit/pkg/jsparse"
-	"github.com/GuyARoss/orbit/pkg/log"
 	parseerror "github.com/GuyARoss/orbit/pkg/parse_error"
-	"github.com/GuyARoss/orbit/pkg/webwrap"
 )
 
 // SessionOpts are options used for creating a new session
@@ -34,295 +28,198 @@ type SessionOpts struct {
 
 // devSession is the internal state for processing change requests during a development process
 type devSession struct {
+	mu sync.Mutex
 	*SessionOpts
 
 	RootComponents srcpack.PackComponentFileMap
 	SourceMap      dependtree.DependencySourceMap
-	packer         srcpack.Packer
-	libout         libout.BundleWriter
-	ChangeRequest  *changeRequest
+	packPage       func(string) (srcpack.PackComponent, error)
+	dirty          map[string]bool
+	lastFile       string
+	lastBuild      time.Time
 }
 
 // ChangeRequestOpts options used for processing a change request
 type ChangeRequestOpts struct {
 	SafeFileTimeout time.Duration
 	HotReload       hotreload.HotReloader
-	Hook            *srcpack.SyncHook
 	Parser          jsparse.JSParser
 }
 
 var ErrFileTooRecentlyProcessed = errors.New("change not accepted, file too recently processed")
 
-// DoBundleKeyChangeRequest processes a change request for a bundle key
+// Pages are built at startup. Only rebuild on navigation if a page changed
+// while it was inactive.
 func (s *devSession) DoBundleKeyChangeRequest(bundleKey string, opts *ChangeRequestOpts) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dirty[bundleKey] {
+		return nil
+	}
 	component := s.RootComponents.FindBundleKey(bundleKey)
-	err := s.DirectFileChangeRequest("", component, opts)
-
-	if err != nil {
-		return parseerror.FromError(err, component.OriginalFilePath())
+	if component == nil {
+		return nil
 	}
-
-	err = opts.HotReload.ReloadSignal()
-	if err != nil {
-		return parseerror.FromError(err, component.OriginalFilePath())
-	}
-	return nil
+	return s.repack(component.OriginalFilePath(), opts, component)
 }
 
-// ProcessChangeRequest will determine which type of change request is required for computation of the request file
+// DoFileChangeRequest rebuilds the active pages affected by one edit.
 func (s *devSession) DoFileChangeRequest(filePath string, opts *ChangeRequestOpts) error {
-	// if this file has been recently processed (specified by the timeout flag), do not process it.
-	if !s.ChangeRequest.IsWithinRage(filePath, opts.SafeFileTimeout) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	filePath = filepath.Clean(filePath)
+	if filePath == s.lastFile && time.Since(s.lastBuild) <= opts.SafeFileTimeout {
 		return ErrFileTooRecentlyProcessed
 	}
 
-	// file detected in the orbit output, we don't want to process any of these EVER
 	if strings.Contains(filePath, ".orbit") {
 		return nil
 	}
 
-	// root components aka "pages" are searched, if it is not
-	// null we can assume that the bundle is not a before identified page
-	root := s.RootComponents[filePath]
-
-	// determine if the bundle is currently active in the browser
-	// if so recompute the bundle and send refresh signal back to browser
-	if root != nil && opts.HotReload.IsActiveBundle(root.BundleKey()) {
-		err := s.DirectFileChangeRequest(filePath, root, opts)
-		if err != nil {
-			return parseerror.FromError(err, filePath)
+	root := s.RootComponents.Find(filePath)
+	if s.isPage(filePath, opts.Parser) {
+		// Route declarations and exported page names are compiled into
+		// Go. Check them even when the edited page is inactive in the browser.
+		doc, err := opts.Parser.Parse(filePath, s.ApplicationDir)
+		if errors.Is(err, os.ErrNotExist) {
+			if root == nil {
+				return nil
+			}
+			return s.updatePage(filePath, true)
 		}
-
-		err = opts.HotReload.ReloadSignal()
-		if err != nil {
-			return parseerror.FromError(err, filePath)
-		}
-
-		// no need to continue, root file has already been processed.
-		return nil
-	}
-
-	// determine if the change request is a new page, and attempt to build it
-	// TODO(guy) magic string : "pages" allow support for this keyword from a flag
-	if strings.Contains(filePath, "pages/") {
-		err := s.NewPageFileChangeRequest(context.Background(), filePath)
-
-		if err != nil {
-			return parseerror.FromError(err, filePath)
-		}
-	}
-
-	// determine if the source exists as a page dependency, if so, recompute and send refresh signal
-	sources := s.SourceMap.FindRoot(filePath)
-	if len(sources) > 0 {
-		// component is not root, we need to find in which tree(s) the component exists & execute
-		// a repack for each of those components & their dependent branches.
-		err := s.IndirectFileChangeRequest(sources, filePath, opts)
-		if err != nil {
-			return parseerror.FromError(err, filePath)
-		}
-
-		err = opts.HotReload.ReloadSignal()
-		if err != nil {
-			return parseerror.FromError(err, filePath)
-		}
-	}
-
-	return nil
-}
-
-// DirectFileChangeRequest processes a change request for a root component directly
-func (s *devSession) DirectFileChangeRequest(filePath string, component srcpack.PackComponent, opts *ChangeRequestOpts) error {
-	// if component is one of the root components, we will just repack that component
-	if component == nil {
-		return nil
-	}
-
-	if filePath == "" {
-		filePath = component.OriginalFilePath()
-	}
-
-	opts.Hook.WrapFunc(component.OriginalFilePath(), func() *webwrap.WrapStats {
-		component.Repack()
-
-		return component.WebWrapper().Stats()
-	})
-
-	s.ChangeRequest.Push(filePath, component.BundleKey())
-
-	fmt.Println("the struct", s)
-	sourceMap, err := srcpack.New(s.ApplicationDir, []srcpack.PackComponent{component}, &srcpack.NewSourceMapOpts{
-		Parser:     opts.Parser,
-		WebDirPath: s.ApplicationDir,
-	})
-	if err != nil {
-		return err
-	}
-
-	s.SourceMap = s.SourceMap.MergeOverKey(sourceMap)
-
-	return nil
-}
-
-// IndirectFileChangeRequest processes a change request for a file that may be a dependency of a root component
-func (s *devSession) IndirectFileChangeRequest(sources []string, indirectFile string, opts *ChangeRequestOpts) error {
-	// we iterate through each of the root sources for the source until the component bundle has been found.
-	for _, source := range sources {
-		component := s.RootComponents.Find(source)
-
-		if !opts.HotReload.IsActiveBundle(component.BundleKey()) {
-			continue
-		}
-
-		opts.Hook.WrapFunc(component.OriginalFilePath(), func() *webwrap.WrapStats {
-			component.Repack()
-
-			return component.WebWrapper().Stats()
-		})
-
-		s.ChangeRequest.Push(indirectFile, component.BundleKey())
-
-		sourceMap, err := srcpack.New(s.ApplicationDir, []srcpack.PackComponent{component}, &srcpack.NewSourceMapOpts{
-			Parser:     opts.Parser,
-			WebDirPath: s.ApplicationDir,
-		})
 		if err != nil {
 			return err
 		}
+		if root == nil || doc.DefaultExport() == nil || root.Name() != doc.Name() ||
+			root.JsDocument().OrbitRoutePath() != doc.OrbitRoutePath() {
+			return s.updatePage(filePath, false)
+		}
+	}
 
-		s.SourceMap = s.SourceMap.MergeOverKey(sourceMap)
+	// One import can be shared by active and inactive pages.
+	var active srcpack.PackedComponentList
+	queue := func(c srcpack.PackComponent) {
+		if c == nil {
+			return
+		}
+		if opts.HotReload.IsActiveBundle(c.BundleKey()) {
+			active = append(active, c)
+		} else {
+			s.dirty[c.BundleKey()] = true
+		}
+	}
+	queue(root)
+	for _, source := range s.SourceMap.FindRoot(filePath) {
+		queue(s.RootComponents.Find(source))
+	}
+	if len(active) == 0 {
 		return nil
 	}
-
-	return nil
+	return s.repack(filePath, opts, active...)
 }
 
-var ErrCannotBuildAssetKeys = errors.New("cannot build asset keys")
-
-// NewPageFileChangeRequest processes a change request for file that is detected as a new page
-func (s *devSession) NewPageFileChangeRequest(ctx context.Context, file string) error {
-	ats, err := assets.AssetKeys()
-	if err != nil {
-		return ErrCannotBuildAssetKeys
+// Refresh the dependency map and shared SSR entry once per edit.
+func (s *devSession) repack(filePath string, opts *ChangeRequestOpts, active ...srcpack.PackComponent) error {
+	for _, c := range active {
+		if err := c.Repack(); err != nil {
+			return parseerror.FromError(err, filePath)
+		}
 	}
-
-	component, err := s.packer.PackSingle(log.NewEmptyLogger(), file)
-	if err != nil {
-		return err
+	pages := make(srcpack.PackedComponentList, 0, len(s.RootComponents))
+	for _, c := range s.RootComponents {
+		pages = append(pages, c)
 	}
-
-	ctx = context.WithValue(ctx, webwrap.BundlerID, s.Mode)
-	s.libout.AcceptComponent(ctx, component, &webwrap.CacheDOMOpts{
-		CacheDir:  ".orbit/dist",
-		WebPrefix: "/p/",
-	})
-
-	if err = s.libout.WriteLibout(libout.NewGOLibout(
-		ats.AssetKey(assets.Tests),
-		ats.AssetKey(assets.PrimaryPackage),
-	), &libout.FilePathOpts{
-		TestFile: fmt.Sprintf("%s/%s/orb_test.go", s.OutDir, s.PackageName),
-		EnvFile:  fmt.Sprintf("%s/%s/orb_env.go", s.OutDir, s.PackageName),
-		HTTPFile: fmt.Sprintf("%s/%s/orb_http.go", s.OutDir, s.PackageName),
-	}); err != nil {
-		return err
+	if err := s.refreshDependencies(pages); err != nil {
+		return parseerror.FromError(err, filePath)
 	}
-
-	sourceMap, err := srcpack.New(s.ApplicationDir, []srcpack.PackComponent{component}, &srcpack.NewSourceMapOpts{
-		Parser:     &jsparse.JSFileParser{},
-		WebDirPath: s.ApplicationDir,
-	})
-	if err != nil {
-		return err
+	for _, c := range active {
+		delete(s.dirty, c.BundleKey())
 	}
-
-	s.SourceMap = s.SourceMap.Merge(sourceMap)
-	s.RootComponents.Set(component)
-
-	s.ChangeRequest.Push(file, component.BundleKey())
-
-	return nil
+	s.lastFile, s.lastBuild = filePath, time.Now()
+	return parseerror.FromError(opts.HotReload.ReloadSignal(), filePath)
 }
 
-// New creates a new active dev session with the following:
-//  1. a flat tree represented by a map of the root page in component form
-//  2. initializes the development build process
+func (s *devSession) refreshDependencies(pages srcpack.PackedComponentList) error {
+	s.SourceMap = pages.SourceMap()
+	return srcpack.BuildServer(pages, srcpack.BundleOptions{Mode: s.Mode, NodeModuleDir: s.NodeModulePath})
+}
+
+func (s *devSession) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.RootComponents {
+		c.Dispose()
+	}
+}
+
+// Match the page discovery rules in BuildOpts.FindAllPages, including its
+// one level of subdirectories. Other packages can have their own pages/ tree.
+func (s *devSession) isPage(path string, parser jsparse.JSParser) bool {
+	if s.PriorityEntry != "" {
+		return path == filepath.Join(s.ApplicationDir, s.PriorityEntry)
+	}
+	dir := filepath.Dir(path)
+	pages := filepath.Join(s.ApplicationDir, "pages")
+	return (dir == pages || filepath.Dir(dir) == pages) && parser.CanParse(path)
+}
+
+// Replace the changed page while retaining incremental contexts for the rest.
+// The resulting Go file writes go through the same watcher as handwritten code.
+func (s *devSession) updatePage(file string, remove bool) error {
+	previous := s.RootComponents.Find(file)
+	pages := make(srcpack.PackedComponentList, 0, len(s.RootComponents)+1)
+	for path, page := range s.RootComponents {
+		if path != file {
+			pages = append(pages, page)
+		}
+	}
+	var replacement srcpack.PackComponent
+	if !remove {
+		path := file
+		if previous != nil {
+			path = previous.OriginalFilePath()
+		}
+		var err error
+		replacement, err = s.packPage(path)
+		if err != nil {
+			return err
+		}
+		pages = append(pages, replacement)
+	}
+
+	if err := s.writePackage(pages, s.HotReloadPort); err != nil {
+		if replacement != nil {
+			replacement.Dispose()
+		}
+		return err
+	}
+	if previous != nil {
+		delete(s.dirty, previous.BundleKey())
+		previous.Dispose()
+		delete(s.RootComponents, file)
+	}
+	if replacement != nil {
+		s.RootComponents.Set(replacement)
+		s.lastFile, s.lastBuild = file, time.Now()
+	}
+	return s.refreshDependencies(pages)
+}
+
+// NewDevSession builds the initial pages and retains their incremental contexts.
 func NewDevSession(ctx context.Context, opts *SessionOpts) (*devSession, error) {
-	ats, err := assets.AssetKeys()
-	if err != nil {
-		panic(err)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	err = (&FileStructure{
-		PackageName: opts.PackageName,
-		OutDir:      opts.OutDir,
-		Assets: []fs.DirEntry{
-			ats.AssetEntry(assets.WebPackConfig),
-			ats.AssetEntry(assets.SSRProtoFile),
-			ats.AssetEntry(assets.JsWebPackConfig),
-			ats.AssetEntry(assets.WebPackSWCConfig),
-		},
-		Dist: []fs.DirEntry{ats.AssetEntry(assets.HotReload)},
-	}).Make()
-
+	packer, err := opts.prepare(true)
 	if err != nil {
 		return nil, err
 	}
-
-	c, err := CachedEnvFromFile(fmt.Sprintf("%s/%s/orb_env.go", opts.OutDir, opts.PackageName))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-
-	packer := srcpack.NewDefaultPacker(log.NewEmptyLogger(), &srcpack.DefaultPackerOpts{
-		WebDir:              opts.ApplicationDir,
-		BundlerMode:         opts.Mode,
-		NodeModuleDir:       opts.NodeModulePath,
-		CachedBundleKeys:    c,
-		SkipFirstPassBundle: true,
-	})
-
-	// @@todo(guy) magic string : "pages" allow support for this keyword from a flag
-	pageFiles := fsutils.DirFiles(fmt.Sprintf("%s/pages", opts.ApplicationDir))
-	components, err := packer.PackMany(pageFiles)
+	components, err := packer.PackMany(opts.FindAllPages(), nil)
 	if err != nil {
 		return nil, err
 	}
-
-	bg := libout.New(&libout.BundleGroupOpts{
-		PackageName:   opts.PackageName,
-		BaseBundleOut: ".orbit/dist",
-		BundleMode:    opts.Mode,
-		PublicDir:     opts.PublicPath,
-		HotReloadPort: opts.HotReloadPort,
-	})
-
-	ctx = context.WithValue(ctx, webwrap.BundlerID, opts.Mode)
-
-	if err = bg.AcceptComponents(ctx, components, &webwrap.CacheDOMOpts{
-		CacheDir:  ".orbit/dist",
-		WebPrefix: "/p/",
-	}); err != nil {
-		return nil, err
-	}
-
-	err = bg.WriteLibout(libout.NewGOLibout(
-		ats.AssetKey(assets.Tests),
-		ats.AssetKey(assets.PrimaryPackage),
-	), &libout.FilePathOpts{
-		TestFile: fmt.Sprintf("%s/%s/orb_test.go", opts.OutDir, opts.PackageName),
-		EnvFile:  fmt.Sprintf("%s/%s/orb_env.go", opts.OutDir, opts.PackageName),
-		HTTPFile: fmt.Sprintf("%s/%s/orb_http.go", opts.OutDir, opts.PackageName),
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	sourceMap, err := srcpack.New(opts.ApplicationDir, components, &srcpack.NewSourceMapOpts{
-		Parser:     &jsparse.JSFileParser{},
-		WebDirPath: opts.ApplicationDir,
-	})
-	if err != nil {
+	if err := opts.writePackage(components, opts.HotReloadPort); err != nil {
+		components.Dispose()
 		return nil, err
 	}
 
@@ -334,38 +231,8 @@ func NewDevSession(ctx context.Context, opts *SessionOpts) (*devSession, error) 
 	return &devSession{
 		SessionOpts:    opts,
 		RootComponents: rootComponents,
-		SourceMap:      sourceMap,
-		packer:         packer,
-		libout:         bg,
-		ChangeRequest: &changeRequest{
-			changeRequests: allocatedstack.New(10),
-		},
+		SourceMap:      components.SourceMap(),
+		packPage:       packer.PackSingle,
+		dirty:          make(map[string]bool),
 	}, nil
-}
-
-// changeRequest holds the most recent file changes that have happened in the development cycle
-type changeRequest struct {
-	LastProcessedAt time.Time
-	LastFileName    string
-
-	changeRequests *allocatedstack.Stack
-}
-
-func (c *changeRequest) ExistsInCache(file string) bool {
-	return c.changeRequests.Contains(file)
-}
-
-func (c *changeRequest) Push(fileName string, bundleKey string) {
-	c.LastFileName = fileName
-	c.LastProcessedAt = time.Now()
-
-	c.changeRequests.Add(bundleKey)
-}
-
-func (c *changeRequest) IsWithinRage(file string, t time.Duration) bool {
-	if c != nil && file == c.LastFileName {
-		return time.Since(c.LastProcessedAt).Seconds() > t.Seconds()
-	}
-
-	return true
 }

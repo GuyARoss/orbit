@@ -5,7 +5,6 @@
 package jsparse
 
 import (
-	"context"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -25,6 +24,8 @@ func TestFormatImportLine(t *testing.T) {
 		{`import React from "../react"`, "import React from '../../../test/react.jsx'"},
 		{"import { tool } from '../tools/test'", "import { tool } from '../../../test/tools/test.jsx'"},
 		{"import { tool } from '../tools/test.js'", "import { tool } from '../../../test/tools/test.js'"},
+		{"import Thing from './ui.v2/thing'", "import Thing from '../../../thing/ui.v2/thing.jsx'"},
+		{"import Thing from './ui.js/thing.js'", "import Thing from '../../../thing/ui.js/thing.js'"},
 		{"import 'thing.css'", "import 'thing.css'"},
 	}
 
@@ -143,7 +144,7 @@ func TestTokenizeCommentString(t *testing.T) {
 
 	for _, d := range tt {
 		cdoc := NewEmptyDocument()
-		_, err := cdoc.tokenizeLine(context.TODO(), "", d.i)
+		err := cdoc.tokenizeLine("", d.i)
 
 		if err != nil {
 			t.Errorf("error not expected %s", err)
@@ -202,7 +203,7 @@ func TestTokenizeLine(t *testing.T) {
 
 	for i, d := range tt {
 		cdoc := NewEmptyDocument()
-		_, got := cdoc.tokenizeLine(context.TODO(), d.path, d.i)
+		got := cdoc.tokenizeLine(d.path, d.i)
 
 		if got != nil {
 			t.Error("did not expect error during line tokenization")
@@ -231,13 +232,13 @@ func TestTokenizeLine(t *testing.T) {
 
 func TestTokenizeLine_DetectExport(t *testing.T) {
 	cdoc := NewEmptyDocument()
-	_, err := cdoc.tokenizeLine(context.TODO(), "", "function Thing() {}")
+	err := cdoc.tokenizeLine("", "function Thing() {}")
 	if err != nil {
 		t.Errorf("error occurred %s", err)
 		return
 	}
 
-	_, err = cdoc.tokenizeLine(context.TODO(), "", "export default Thing")
+	err = cdoc.tokenizeLine("", "export default Thing")
 	if err != nil {
 		t.Errorf("error occurred %s", err)
 		return
@@ -322,7 +323,7 @@ func TestParseComment(t *testing.T) {
 	line := "// orbit:route /page/:id"
 
 	doc := &DefaultJSDocument{}
-	doc.parseComment(line, strings.Split(line, string(CommentToken)))
+	doc.parseComment(line)
 
 	if doc.orbitRoute != "/page/:id" {
 		t.Errorf("incorrect orbit route '%s'", doc.orbitRoute)

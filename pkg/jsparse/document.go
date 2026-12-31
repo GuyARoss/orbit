@@ -5,10 +5,9 @@
 package jsparse
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"regexp"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -22,7 +21,6 @@ type JSDocument interface {
 	Imports() []*ImportDependency
 	AddImport(*ImportDependency) []*ImportDependency
 	Other() []string
-	// AddOther(string) []string
 	AddOther(...string)
 	Extension() string
 	AddSerializable(s JSSerialize)
@@ -58,7 +56,6 @@ const (
 )
 
 var declarationTokens = []JSToken{VarToken, ConstToken, FuncToken, LetToken, ExportDefaultToken, ImportToken}
-var exportTokens = []JSToken{ExportDefaultToken, ExportConstToken}
 var stringTokens = []JSToken{DoubleQuoteToken, SingleQuoteToken, MultiStringToken}
 
 type JsDocumentScope struct {
@@ -107,45 +104,25 @@ type DefaultJSDocument struct {
 	name          string
 	inDeadBlock   bool
 	orbitRoute    string
+	metadataOnly  bool
 }
 
 func (p *DefaultJSDocument) OrbitRoutePath() string { return p.orbitRoute }
 
 func (p *DefaultJSDocument) Clone() JSDocument {
-	return &DefaultJSDocument{
-		imports:       p.imports,
-		other:         p.other,
-		serializable:  p.serializable,
-		webDir:        p.webDir,
-		pageDir:       p.pageDir,
-		extension:     p.extension,
-		scope:         p.scope,
-		defaultExport: p.defaultExport,
-		name:          p.name,
-		inDeadBlock:   p.inDeadBlock,
+	clone := *p
+	return &clone
+}
+
+func (p *DefaultJSDocument) parseComment(comment string) {
+	if _, route, ok := strings.Cut(comment, string(OrbitRouteToken)); ok {
+		p.orbitRoute = strings.TrimSpace(route)
 	}
 }
 
-func (p *DefaultJSDocument) parseComment(line string, commentDelimitedLine []string) {
-	if len(commentDelimitedLine) < 2 {
-		return
-	}
-
-	switch {
-	case strings.Contains(commentDelimitedLine[1], string(OrbitRouteToken)):
-		t := strings.Split(line, string(OrbitRouteToken))
-		if len(t) <= 1 {
-			return
-		}
-
-		p.orbitRoute = strings.TrimSpace(t[1])
-	}
-}
-
-// tokenizeLine tokenizes each line and serializes it to the provided JSDocument
-func (p *DefaultJSDocument) tokenizeLine(ctx context.Context, pageDir string, line string) (context.Context, error) {
-	if len(line) == 0 {
-		return ctx, nil
+func (p *DefaultJSDocument) tokenizeLine(pageDir, line string) error {
+	if line == "" {
+		return nil
 	}
 
 	parsedLine := line
@@ -160,93 +137,55 @@ func (p *DefaultJSDocument) tokenizeLine(ctx context.Context, pageDir string, li
 
 	if p.inDeadBlock {
 		p.AddOther(line)
-
-		return ctx, nil
+		return nil
 	}
-
 	if strings.Contains(parsedLine, string(CommentToken)) {
-		// the only part of the comment line that is valid would be everything before the comment
-		commentDelimited := strings.Split(line, string(CommentToken))
-
-		// procedure to check if the comment contains orbit specific information
-		p.parseComment(line, commentDelimited)
-
-		return p.tokenizeLine(ctx, pageDir, commentDelimited[0])
+		code, comment, _ := strings.Cut(line, string(CommentToken))
+		p.parseComment(comment)
+		return p.tokenizeLine(pageDir, code)
 	}
 
-	for _, decToken := range declarationTokens {
-		if strings.Contains(parsedLine, string(decToken)) {
-			switch decToken {
-			case ImportToken:
+	for _, token := range declarationTokens {
+		if !strings.Contains(parsedLine, string(token)) {
+			continue
+		}
+		if token == ImportToken {
+			if !p.metadataOnly {
 				p.imports = append(p.imports, p.formatImportLine(line))
-				return ctx, nil
-			case ExportDefaultToken, ExportConstToken:
-				name, err := extractJSTokenName(line, decToken)
-
-				if err != nil {
-					return ctx, err
-				}
-
-				if p.scope[name] != nil {
-					if decToken == ExportDefaultToken {
-						p.defaultExport = p.scope[name]
-						p.name = name
-					}
-					return ctx, nil
-				} else {
-					v, err := p.parseInformalExportDefault(pageDir, line)
-					if err != nil || v {
-						return ctx, err
-					}
-				}
 			}
+			return nil
+		}
 
-			name, err := extractJSTokenName(line, decToken)
-			if err != nil {
-				return ctx, err
+		name, err := extractJSTokenName(line, token)
+		if err != nil {
+			return err
+		}
+		if token == ExportDefaultToken {
+			if scope := p.scope[name]; scope != nil {
+				p.defaultExport, p.name = scope, name
+				return nil
 			}
-			exportMethod := ExportNone
-
-			isDefault := false
-			for _, e := range exportTokens {
-				if strings.Contains(line, string(e)) {
-					switch e {
-					case ExportDefaultToken:
-						exportMethod = ExportDefault
-						isDefault = true
-					case ExportConstToken:
-						exportMethod = ExportConst
-					}
-				}
-			}
-
-			args, err := parseArgs(line)
-			if err != nil {
-				return ctx, err
-			}
-
-			scope := &JsDocumentScope{
-				Name:      name,
-				Export:    exportMethod,
-				TokenType: decToken,
-				Args:      args,
-			}
-
-			p.scope[name] = scope
-
-			if isDefault {
-				if decToken == ExportDefaultToken {
-					p.defaultExport = p.scope[name]
-					p.name = name
-				}
-				return ctx, nil
+			if p.parseInformalExportDefault(pageDir, line) {
+				return nil
 			}
 		}
+
+		export := ExportNone
+		switch {
+		case strings.Contains(line, string(ExportDefaultToken)):
+			export = ExportDefault
+		case strings.Contains(line, string(ExportConstToken)):
+			export = ExportConst
+		}
+		scope := &JsDocumentScope{Name: name, Export: export, TokenType: token, Args: parseArgs(line)}
+		p.scope[name] = scope
+		if token == ExportDefaultToken {
+			p.defaultExport, p.name = scope, name
+			return nil
+		}
 	}
-
 	p.AddOther(line)
-
-	return ctx, nil
+	return nil
 }
 
 func formatPathToPageName(path string) string {
@@ -269,13 +208,11 @@ func formatPathToPageName(path string) string {
 	return pageName
 }
 
-func (p *DefaultJSDocument) parseInformalExportDefault(pageDir string, line string) (bool, error) {
-	exportData := strings.TrimSpace(strings.Split(line, string(ExportDefaultToken))[1])
-	if len(exportData) == 0 {
-		return false, nil
-	}
-	if match := regexp.MustCompile("\\{|\\}|\\[|\\]|\\(|\\)"); !match.Match([]byte(exportData)) {
-		return false, nil
+func (p *DefaultJSDocument) parseInformalExportDefault(pageDir, line string) bool {
+	_, exportData, _ := strings.Cut(line, string(ExportDefaultToken))
+	exportData = strings.TrimSpace(exportData)
+	if !strings.ContainsAny(exportData, "{}[]()") {
+		return false
 	}
 
 	pageName := formatPathToPageName(pageDir)
@@ -291,7 +228,7 @@ func (p *DefaultJSDocument) parseInformalExportDefault(pageDir string, line stri
 	p.defaultExport = p.scope[pageName]
 	p.name = pageName
 
-	return true, nil
+	return true
 }
 
 func isIndexPath(finalPath string) bool {
@@ -370,21 +307,18 @@ func (p *DefaultJSDocument) formatImportLine(line string) *ImportDependency {
 	// we can validate this by checking if the import path is a dir
 	if isIndexPath(finalPath) {
 		finalPath += "/index"
-		cleanWebDirPaths = append(cleanWebDirPaths, "index")
 	}
 
-	extension := pageExtension(verifyPath(finalPath))
-
-	finalPath = strings.ReplaceAll(finalPath, fmt.Sprintf(".%s", extension), "")
-	newPath := fmt.Sprintf("'../../../%s.%s'", finalPath, extension)
+	if filepath.Ext(finalPath) == "" {
+		finalPath += "." + pageExtension(verifyPath(finalPath))
+	}
+	newPath := fmt.Sprintf("'../../../%s'", finalPath)
 
 	statementWithoutPath := strings.Replace(line, fmt.Sprintf("%c%s%c", pathChar, path, pathChar), newPath, 1)
 
-	initialPath := strings.ReplaceAll(strings.Join(cleanWebDirPaths, "/"), fmt.Sprintf(".%s", extension), "")
-
 	return &ImportDependency{
 		FinalStatement: statementWithoutPath,
-		InitialPath:    fmt.Sprintf("%s.%s", initialPath, extension),
+		InitialPath:    finalPath,
 		Type:           importType,
 	}
 }
@@ -392,34 +326,18 @@ func (p *DefaultJSDocument) formatImportLine(line string) *ImportDependency {
 func (p *DefaultJSDocument) WriteFile(dir string) error {
 	out := strings.Builder{}
 	for _, imp := range p.imports {
-		out.WriteString(fmt.Sprintf("%s\n", imp.FinalStatement))
+		fmt.Fprintln(&out, imp.FinalStatement)
 	}
 
 	for _, other := range p.other {
-		out.WriteString(fmt.Sprintf("%s\n", other))
+		fmt.Fprintln(&out, other)
 	}
 
 	for _, s := range p.serializable {
 		out.WriteString(s.Serialize())
 	}
 
-	f, err := os.OpenFile(dir, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
-	if err != nil {
-		return err
-	}
-
-	defer f.Close()
-
-	err = f.Truncate(0)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(f, "%s", out.String())
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return os.WriteFile(dir, []byte(out.String()), 0644)
 }
 
 func (p *DefaultJSDocument) DefaultExport() *JsDocumentScope {
@@ -450,9 +368,9 @@ func (p *DefaultJSDocument) AddImport(dependency *ImportDependency) []*ImportDep
 	return p.imports
 }
 
-func (p *DefaultJSDocument) AddOther(new ...string) {
-	for _, n := range new {
-		p.other = append(p.other, n)
+func (p *DefaultJSDocument) AddOther(lines ...string) {
+	if !p.metadataOnly {
+		p.other = append(p.other, lines...)
 	}
 }
 
@@ -481,15 +399,14 @@ func NewImportDocument(imports ...*ImportDependency) *DefaultJSDocument {
 
 // NewDocument creates a new JS document
 func NewDocument(webDir string, pageDir string) *DefaultJSDocument {
-	return &DefaultJSDocument{
-		webDir:        webDir,
-		pageDir:       pageDir,
-		extension:     pageExtension(pageDir),
-		serializable:  make([]JSSerialize, 0),
-		scope:         make(map[string]*JsDocumentScope),
-		imports:       make([]*ImportDependency, 0),
-		defaultExport: &JsDocumentScope{},
+	doc := NewEmptyDocument()
+	doc.webDir = webDir
+	doc.pageDir = pageDir
+	doc.extension = strings.TrimPrefix(filepath.Ext(pageDir), ".")
+	if doc.extension == "" {
+		doc.extension = pageExtension(pageDir)
 	}
+	return doc
 }
 
 type JSSerialize interface {
@@ -521,7 +438,7 @@ func (s *JsDocSwitch) Serialize() string {
 
 		switch v.JSType {
 		case JSNumber:
-			e = fmt.Sprintf("%s", v.Value)
+			e = v.Value
 		default:
 			e = fmt.Sprintf("'%s'", v.Value)
 		}
@@ -585,14 +502,7 @@ type JsDocFunc struct {
 }
 
 func (s *JsDocFunc) Serialize() string {
-	w := strings.Builder{}
-
-	w.WriteString(s.Declaration)
-	w.WriteString("{")
-	w.WriteString(s.body.Serialize())
-	w.WriteString("}")
-
-	return w.String()
+	return s.Declaration + "{" + s.body.Serialize() + "}"
 }
 
 func NewFunc(declaration string, body JSSerialize) *JsDocFunc {

@@ -5,8 +5,6 @@
 package mock
 
 import (
-	"sync"
-
 	"github.com/GuyARoss/orbit/pkg/jsparse"
 	"github.com/GuyARoss/orbit/pkg/webwrap"
 	"github.com/GuyARoss/orbit/pkg/webwrap/mock"
@@ -14,7 +12,7 @@ import (
 
 type MockPackedComponent struct {
 	WasRepacked bool
-	Depends     []*jsparse.ImportDependency
+	Depends     []string
 	FilePath    string
 	Key         string
 	RealName    string
@@ -25,15 +23,14 @@ func (m *MockPackedComponent) Repack() error {
 	return nil
 }
 
-func (m *MockPackedComponent) IsStaticResource() bool { return false }
-func (m *MockPackedComponent) RepackForWaitGroup(wg *sync.WaitGroup) error {
-	return nil
-}
-func (m *MockPackedComponent) OriginalFilePath() string                  { return m.FilePath }
-func (m *MockPackedComponent) Dependencies() []*jsparse.ImportDependency { return m.Depends }
-func (m *MockPackedComponent) BundleKey() string                         { return m.Key }
-func (m *MockPackedComponent) Name() string                              { return m.RealName }
-func (m *MockPackedComponent) WebWrapper() webwrap.JSWebWrapper          { return &mock.MockWrapper{} }
+func (m *MockPackedComponent) IsStaticResource() bool           { return false }
+func (m *MockPackedComponent) Dispose()                         {}
+func (m *MockPackedComponent) OriginalFilePath() string         { return m.FilePath }
+func (m *MockPackedComponent) Dependencies() []string           { return m.Depends }
+func (m *MockPackedComponent) ContentHash() string              { return "" }
+func (m *MockPackedComponent) BundleKey() string                { return m.Key }
+func (m *MockPackedComponent) Name() string                     { return m.RealName }
+func (m *MockPackedComponent) WebWrapper() webwrap.JSWebWrapper { return &mock.MockWrapper{} }
 func (m *MockPackedComponent) JsDocument() jsparse.JSDocument {
 	return jsparse.NewEmptyDocument()
 }

@@ -1,13 +1,17 @@
 package orbitgen
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 )
 // Request is the standard request payload for the orbit page handler
 // this is just a fancy wrapper around the http request & response that will also assist
@@ -38,44 +42,38 @@ func (s *htmlDoc) render() string {
 	</html>`, strings.Join(s.Head, ""), strings.Join(s.Body, ""))
 }
 func (s *htmlDoc) merge(doc *htmlDoc) *htmlDoc {
-	s.Body = append(s.Body, doc.Body...)
-	s.Head = append(s.Head, doc.Head...)
+	s.Body = append(doc.Body, s.Body...)
+	s.Head = append(doc.Head, s.Head...)
 	return s
 }
-// parseStaticDocument attempts to find the specified document and return it as a string
-func parseStaticDocument(path string) (string, error) {
-	_, err := os.Stat(path)
-	if !os.IsNotExist(err) {
-		f, _ := ioutil.ReadFile(path)
-		return string(f), nil
+func readStaticPage(page PageRender) ([]byte, bool) {
+	if !staticResourceMap[page] {
+		return nil, false
 	}
-	return "", fmt.Errorf("static document does not exist for '%s'", publicDir)
+	data, err := os.ReadFile(filepath.Join(bundleDir, string(page)))
+	return data, err == nil
 }
 // build buildHTMLPages creates the htmldocument given data for orbits manifest and the page's
 func buildHTMLPages(data []byte, pages ...PageRender) *htmlDoc {
 	body := make([]string, 0)
 	head := make([]string, 0)
 	isWrapped := make(map[string]bool)
+	var livePages []PageRender
 	for _, p := range pages {
-		// if the page is of static origin, we first check to see if it exists on the file system
-		// if it does, it will be applied to the current html document, rather than returned directly
-		// this is to support the usage of static html within micro-frontends
-		if staticResourceMap[p] {
-			staticDocument, err := parseStaticDocument(fmt.Sprintf("%s%c%s", http.Dir(bundleDir), os.PathSeparator, p))
-			if err == nil {
-				body = append(body, innerHTML(string(staticDocument), "<body>", "</body>"))
-				head = append(head, innerHTML(string(staticDocument), "<head>", "</head>"))
-				continue
-			}
+		// Merge pre-rendered pages into the shared document for micro-frontends.
+		if data, ok := readStaticPage(p); ok {
+			html := string(data)
+			body = append(body, innerHTML(html, "<body>", "</body>"))
+			head = append(head, innerHTML(html, "<head>", "</head>"))
+			continue
 		}
 		// wrapping page content should only happen once as it just creates
 		// the requirements for the specific web wrapper to work correctly
+		livePages = append(livePages, p)
 		pv := wrapDocRender[p]
 		if pv != nil && !isWrapped[pv.version] {
 			isWrapped[pv.version] = true
-			for _, b := range pageDependencies[p] {
-				head = append(head, b)
-			}
+			head = append(head, pageDependencies[p]...)
 		}
 	}
 	html := &htmlDoc{
@@ -83,7 +81,8 @@ func buildHTMLPages(data []byte, pages ...PageRender) *htmlDoc {
 		Body: body,
 	}
 	ctx := context.Background()
-	for _, p := range pages {
+	// Static pages already supplied both their markup and their styles.
+	for _, p := range livePages {
 		if op := wrapDocRender[p]; op != nil {
 			html, ctx = op.fn(ctx, string(p), data, html)
 		}
@@ -100,7 +99,7 @@ func innerHTML(str string, subStart string, subEnd string) string {
 func defaultHTMLDoc(override string) *htmlDoc {
 	base := &htmlDoc{Head: []string{`<meta charset="utf-8" />`}, Body: []string{}}
 	// we allow some special operations on the dom for debugging, currently supporting:
-	// - geting the contents of orbit manifest with the function "getManifest"
+	// - getting the contents of orbit manifest with the function "getManifest"
 	if CurrentDevMode == DevBundleMode {
 		base.Body = append(base.Body, `<script class="debug"> const getManifest = () => JSON.parse(document.getElementById("orbit_manifest").textContent) </script>`)
 		base.Body = append(base.Body, `<script class="debug" src="/p/hotreload.js"> </script>`)
@@ -159,8 +158,17 @@ type MuxHandler interface {
 	ServeHTTP(http.ResponseWriter, *http.Request)
 }
 type Serve struct {
-	mux MuxHandler
-	doc *htmlDoc
+	mux              MuxHandler
+	doc              *htmlDoc
+	pagePropHandlers map[PageRender]func() map[string]interface{}
+}
+var ErrPageNotInRouteTable = errors.New("the provided page cannot be used with SetPageProps, these pages require the orbit:route prefix")
+func (s *Serve) SetPageProps(page PageRender, handler func() map[string]interface{}) error {
+	if routeTable[page] == "" {
+		return ErrPageNotInRouteTable
+	}
+	s.pagePropHandlers[page] = handler
+	return nil
 }
 // HandleFunc attaches a handler to the specified pattern, this handler will be
 // ran upon a match of the request path during an incoming http request.
@@ -175,29 +183,12 @@ func (s *Serve) HandleFunc(path string, handler func(c *Request)) {
 				return
 			}
 		}
-		renderPage := func(page PageRender, data interface{}) {
-			if staticResourceMap[page] {
-				if staticDocument, err := parseStaticDocument(fmt.Sprintf("%s%c%s", http.Dir(bundleDir), os.PathSeparator, page)); err == nil {
-					rw.Write([]byte(staticDocument))
+		renderPages := func(data interface{}, pages ...PageRender) {
+			if len(pages) == 1 {
+				if html, ok := readStaticPage(pages[0]); ok {
+					rw.Write(html)
 					return
 				}
-			}
-			d, err := json.Marshal(data)
-			if err != nil {
-				rw.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			doc := buildHTMLPages(d, page)
-			doc.merge(s.doc)
-			rw.WriteHeader(http.StatusOK)
-			rw.Write([]byte(doc.render()))
-		}
-		renderPages := func(data interface{}, pages ...PageRender) {
-			// renderPage (single) has some optimizations for micro-frontends
-			// that should be preferred over the generalized method
-			if len(pages) == 1 {
-				renderPage(pages[0], data)
-				return
 			}
 			d, err := json.Marshal(data)
 			if err != nil {
@@ -210,7 +201,7 @@ func (s *Serve) HandleFunc(path string, handler func(c *Request)) {
 			rw.Write([]byte(doc.render()))
 		}
 		ctx := &Request{
-			RenderPage:  renderPage,
+			RenderPage:  func(page PageRender, data interface{}) { renderPages(data, page) },
 			RenderPages: renderPages,
 			Request:     r,
 			Response:    rw,
@@ -224,32 +215,74 @@ func (s *Serve) HandleFunc(path string, handler func(c *Request)) {
 func (s *Serve) HandlePage(path string, dp DefaultPage) {
 	s.HandleFunc(path, dp.Handle)
 }
+type gzipResponseWriter struct {
+	io.Writer
+	http.ResponseWriter
+}
+func (w *gzipResponseWriter) WriteHeader(status int) {
+	w.Header().Del("Content-Length")
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	return w.Writer.Write(b)
+}
 // setupMuxRequirements creates the required mux handlers for orbit, these include
 // - fileserver for the bundle directory bound to the "/p/" directory
 func (s *Serve) setupMuxRequirements() *Serve {
-	s.mux.Handle("/p/", http.StripPrefix("/p/", http.FileServer(http.Dir(bundleDir))))
+	pool := sync.Pool{
+		New: func() interface{} {
+			return gzip.NewWriter(io.Discard)
+		},
+	}
+	s.mux.HandleFunc("/p/", func(w http.ResponseWriter, r *http.Request) {
+		// TODO(guy): allow these cache policies to be overwritten
+		switch CurrentDevMode {
+		case DevBundleMode:
+			w.Header().Set("Cache-Control", "no-cache, no-store, max-age=0, must-revalidate")
+		case ProdBundleMode:
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := pool.Get().(*gzip.Writer)
+			defer pool.Put(gz)
+			gz.Reset(w)
+			defer gz.Close()
+			http.StripPrefix("/p/", http.FileServer(http.Dir(bundleDir))).ServeHTTP(&gzipResponseWriter{ResponseWriter: w, Writer: gz}, r)
+			return
+		}
+		http.StripPrefix("/p/", http.FileServer(http.Dir(bundleDir))).ServeHTTP(w, r)
+	})
 	return s
 }
 // Serve returns the mux server
 func (s *Serve) Serve() MuxHandler {
+	// rebind data from the route table
+	for page, path := range routeTable {
+		// Go modules targeting versions before 1.22 share the loop variable.
+		page := page
+		s.HandleFunc(path, func(c *Request) {
+			props := make(map[string]interface{})
+			if s.pagePropHandlers[page] != nil {
+				props = s.pagePropHandlers[page]()
+			}
+			c.RenderPage(page, props)
+		})
+	}
 	return s.mux
 }
 func setupDoc() *htmlDoc {
-	html := ""
-	_, err := os.Stat(publicDir)
-	if !os.IsNotExist(err) {
-		// invalid files should already be skipped, besides that, an empty []byte should suffice.
-		data, _ := ioutil.ReadFile(publicDir)
-		html = string(data)
-	}
-	return defaultHTMLDoc(html)
+	// The public template is optional.
+	data, _ := os.ReadFile(publicDir)
+	return defaultHTMLDoc(string(data))
 }
 func New() (*Serve, error) {
 	for _, sfn := range serverStartupTasks {
 		sfn()
 	}
 	return (&Serve{
-		mux: http.NewServeMux(),
-		doc: setupDoc(),
+		mux:              http.NewServeMux(),
+		doc:              setupDoc(),
+		pagePropHandlers: map[PageRender]func() map[string]interface{}{},
 	}).setupMuxRequirements(), nil
 }

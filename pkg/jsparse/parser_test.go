@@ -5,6 +5,8 @@
 package jsparse
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -45,6 +47,9 @@ func TestCanParse(t *testing.T) {
 	}{
 		{`thing.jsx`, true},
 		{"cat.css", false},
+		{"widget.tsx", true},
+		{"entry.ts", true},
+		{"types.d.ts", false},
 		{"tose.js", true},
 	}
 
@@ -55,5 +60,33 @@ func TestCanParse(t *testing.T) {
 		if got != d.o {
 			t.Errorf("(%d) expected %t got %t", i, d.o, got)
 		}
+	}
+}
+
+func TestMetadataOnly(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "page.tsx")
+	source := `// orbit:route /hello
+import React from "react"
+const Hello = ({ name }) => <div>{name}</div>
+export default Hello`
+	if err := os.WriteFile(path, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	full, err := (&JSFileParser{}).Parse(path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := (&JSFileParser{MetadataOnly: true}).Parse(path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Imports()) != 1 || len(full.Other()) == 0 || len(meta.Imports()) != 0 || len(meta.Other()) != 0 {
+		t.Fatal("only full parsing should retain imports and source")
+	}
+	if meta.Name() != "Hello" || meta.Extension() != "tsx" || meta.OrbitRoutePath() != "/hello" ||
+		meta.Key() != full.Key() || len(meta.DefaultExport().Args) == 0 {
+		t.Fatal("missing page metadata")
 	}
 }

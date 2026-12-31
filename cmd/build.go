@@ -8,19 +8,18 @@ import (
 	"fmt"
 
 	"github.com/GuyARoss/orbit/internal"
-	"github.com/GuyARoss/orbit/internal/srcpack"
 	"github.com/GuyARoss/orbit/pkg/experiments"
-	"github.com/GuyARoss/orbit/pkg/jsparse"
 	"github.com/GuyARoss/orbit/pkg/log"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
 var buildCMD = &cobra.Command{
-	Use:   "build",
-	Long:  "bundle data given the specified pages in prod mode",
-	Short: "bundle data given the specified pages in prod mode",
-	Run: func(cmd *cobra.Command, args []string) {
+	Use:          "build",
+	Long:         "bundle data given the specified pages in prod mode",
+	Short:        "bundle data given the specified pages in prod mode",
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := log.NewDefaultLogger()
 
 		err := experiments.Load(logger, viper.GetStringSlice("experimental"))
@@ -30,49 +29,34 @@ var buildCMD = &cobra.Command{
 
 		buildOpts := internal.NewBuildOptsFromViper()
 		if buildOpts.Mode != "production" {
-			logger.Warn(fmt.Sprintf("bundling mode '%s'\n", viper.GetString("build_bundle_mode")))
+			logger.Warn(fmt.Sprintf("bundling mode '%s'\n", buildOpts.Mode))
 		}
 
 		components, err := internal.Build(buildOpts)
-		if len(components) < 1 {
-			logger.Warn("no components were found, exiting")
-			return
+		if err != nil {
+			return err
 		}
-
-		if viper.GetString("spa_entry_path") != "" {
-			// if we are using the spa settings, there will only be a single bundle component
+		if len(components) == 0 {
+			logger.Warn("no components were found, exiting")
+			return nil
+		}
+		if buildOpts.PriorityEntry != "" {
 			if err := internal.BuildSPA(components[0], &internal.SPABuildOpts{
-				PublicHTMLPath: viper.GetString("public_path"),
+				PublicHTMLPath: buildOpts.PublicPath,
 				SpaOutDir:      viper.GetString("spa_out_dir"),
 			}); err != nil {
-				logger.Error(err.Error())
-				return
+				return err
 			}
 		}
-
-		if err != nil {
-			logger.Error(err.Error())
-			return
-		}
-
-		if viper.GetString("audit_path") != "" {
-			components.Write(viper.GetString("audit_path"))
-		}
-
-		if viper.GetString("dep_map_out_dir") != "" {
-			sourceMap, err := srcpack.New(viper.GetString("app_dir"), components, &srcpack.NewSourceMapOpts{
-				WebDirPath: buildOpts.ApplicationDir,
-				Parser:     &jsparse.JSFileParser{},
-			})
-			if err != nil {
-				panic(err)
-			}
-
-			err = sourceMap.Write(viper.GetString("dep_map_out_dir"))
-			if err != nil {
-				panic(err)
+		if path := viper.GetString("audit_path"); path != "" {
+			if err := components.Write(path); err != nil {
+				return err
 			}
 		}
+		if path := viper.GetString("dep_map_out_dir"); path != "" {
+			return components.SourceMap().Write(path)
+		}
+		return nil
 	},
 }
 

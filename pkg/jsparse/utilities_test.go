@@ -19,7 +19,7 @@ func TestCleanExportDefaultName_Errors(t *testing.T) {
 	}
 
 	for i, d := range tt {
-		_, err := extractDefaultExportName(d.i)
+		_, err := extractJSTokenName(d.i, ExportDefaultToken)
 		if !errors.Is(d.o, err) {
 			t.Errorf("(%d) expected error", i)
 		}
@@ -37,7 +37,7 @@ func TestExportDefaultName(t *testing.T) {
 	}
 
 	for i, c := range tt {
-		name, err := extractDefaultExportName(c.i)
+		name, err := extractJSTokenName(c.i, ExportDefaultToken)
 
 		if err != nil {
 			t.Errorf("(%d) error exception should not be thrown %d", i, err)
@@ -128,11 +128,7 @@ func TestParseArgs(t *testing.T) {
 	}
 
 	for i, d := range tt {
-		got, err := parseArgs(d.i)
-		if err != nil {
-			t.Errorf("error should not have been thrown")
-		}
-
+		got := parseArgs(d.i)
 		if len(got) != d.l {
 			t.Errorf("(%d) expected %d got %d", i, d.l, len(got))
 		}

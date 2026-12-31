@@ -53,7 +53,7 @@ type socket interface {
 }
 
 type HotReload struct {
-	m        *sync.Mutex
+	m        sync.Mutex
 	socket   socket
 	upgrader *websocket.Upgrader
 
@@ -67,21 +67,32 @@ type SocketRequest struct {
 	Value     []string `json:"value"`
 }
 
-func (s *HotReload) ReloadSignal() error {
-	if s.IsActive() {
-		return s.socket.WriteJSON(&SocketRequest{
-			Operation: "reload",
-		})
+// Serialize socket writes with client replacement on a browser reload.
+func (s *HotReload) send(request *SocketRequest) error {
+	s.m.Lock()
+	defer s.m.Unlock()
+	if s.socket == nil {
+		return nil
 	}
+	return s.socket.WriteJSON(request)
+}
 
-	return nil
+func (s *HotReload) ReloadSignal() error {
+	return s.send(&SocketRequest{Operation: "reload"})
+}
+
+// RestartSignal lets the browser wait for the Go HTTP listener to be ready.
+func (s *HotReload) RestartSignal() error {
+	return s.send(&SocketRequest{Operation: "restart"})
 }
 
 // IsActiveBundle determines if a bundle is currently active in the web browser
 func (s *HotReload) IsActiveBundle(key string) bool {
 	// only does the check if the browser is connected
 	// if the browser is not connected we return true
-	if !s.IsActive() {
+	s.m.Lock()
+	defer s.m.Unlock()
+	if s.socket == nil {
 		return true
 	}
 
@@ -95,11 +106,15 @@ func (s *HotReload) IsActiveBundle(key string) bool {
 }
 
 func (s *HotReload) IsActive() bool {
+	s.m.Lock()
+	defer s.m.Unlock()
 	return s.socket != nil
 }
 
 func (s *HotReload) CurrentBundleKeys() []string {
-	return s.currentBundleKeys
+	s.m.Lock()
+	defer s.m.Unlock()
+	return append([]string(nil), s.currentBundleKeys...)
 }
 
 func (s *HotReload) upgraderSocket(w http.ResponseWriter, r *http.Request) (socket, error) {
@@ -120,50 +135,37 @@ const (
 
 // EmitLog emits a log to the current hot reload socket if one is available
 func (s *HotReload) EmitLog(level LogLevel, message string) error {
-	if !s.IsActive() {
-		return nil
-	}
-
-	r := &SocketRequest{
+	return s.send(&SocketRequest{
 		Operation: "logger",
 		Value:     []string{strconv.Itoa(int(level)), message},
-	}
-	return s.socket.WriteJSON(r)
+	})
 }
 
 func (s *HotReload) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
-	s.m.Lock()
+	c, err := s.upgraderSocket(w, r)
+	if err != nil {
+		return
+	}
+	var request SocketRequest
+	if err := c.ReadJSON(&request); err != nil || request.Operation != "pages" {
+		c.Close()
+		return
+	}
 
-	// close previous socket conn
+	s.m.Lock()
 	if s.socket != nil {
 		s.socket.Close()
 	}
-
-	c, err := s.upgraderSocket(w, r)
-
-	if err != nil {
-		panic(err)
+	event := RedirectionEvent{
+		PreviousBundleKeys: s.currentBundleKeys,
+		BundleKeys:         request.Value,
 	}
-
-	sockRequest := &SocketRequest{}
-	err = c.ReadJSON(sockRequest)
-
-	if err != nil {
-		panic(err)
-	}
-
 	s.socket = c
-
-	switch sockRequest.Operation {
-	case "pages":
-		s.Redirected <- RedirectionEvent{
-			PreviousBundleKeys: s.currentBundleKeys,
-			BundleKeys:         sockRequest.Value,
-		}
-		s.currentBundleKeys = sockRequest.Value
-	}
-
+	s.currentBundleKeys = request.Value
 	s.m.Unlock()
+
+	// The receiver can immediately trigger a build and send a reload.
+	s.Redirected <- event
 }
 
 func New() *HotReload {
@@ -173,7 +175,6 @@ func New() *HotReload {
 	}
 
 	return &HotReload{
-		m:                 &sync.Mutex{},
 		upgrader:          u,
 		Redirected:        make(chan RedirectionEvent),
 		currentBundleKeys: make([]string, 0),
