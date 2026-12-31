@@ -5,49 +5,14 @@
 package libout
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/GuyARoss/orbit/pkg/embedutils"
 )
 
-func TestMergeImports(t *testing.T) {
-	p := &parsedGoFile{
-		Imports: []string{
-			"1",
-			"2",
-			"3",
-		},
-	}
-
-	p.MergeImports([]string{
-		"4",
-		"5",
-		"6",
-	})
-
-	cm := []string{
-		"1",
-		"2",
-		"3",
-		"4",
-		"5",
-		"6",
-	}
-
-	for i, v := range p.Imports {
-		if cm[i] != v {
-			t.Errorf("import %d expected %s got %s", i, cm[i], v)
-		}
-	}
-}
-
 func TestGoParserParseLine(t *testing.T) {
-	p := &goParser{
-		imports:         make([]string, 0),
-		contextOfImport: false,
-		softImports:     make(map[string]bool),
-	}
-
+	p := &goParser{}
 	f := []struct {
 		in              string
 		out             string
@@ -78,6 +43,9 @@ func TestGoParserParseLine(t *testing.T) {
 			contextOfImport: true,
 			importIndex:     3,
 		},
+		{in: ")", importIndex: 3},
+		{in: "// generated package", out: "// generated package", importIndex: 3},
+		{in: `const msg = "important"`, out: `const msg = "important"`, importIndex: 3},
 	}
 
 	for i, ff := range f {
@@ -101,6 +69,7 @@ func TestGoParsedFileSerialize(t *testing.T) {
 			"1",
 			"2",
 			"3",
+			"1", // duplicate import from a second renderer
 			"4",
 		},
 	}
@@ -119,11 +88,10 @@ func TestGoParsedFileSerialize(t *testing.T) {
 }
 
 func TestEnvFile(t *testing.T) {
-	f := &GOLibout{}
-	loboutFile, err := f.EnvFile(&BundleGroup{
+	group := &BundleGroup{
 		pages: []*page{
 			{
-				name: "SomePage",
+				name: "SomePage", bundleKey: "abc", contentHash: "123",
 			},
 			{
 				name: "SomeSecondPage",
@@ -136,15 +104,17 @@ func TestEnvFile(t *testing.T) {
 			PublicDir:     "/directory/here",
 			HotReloadPort: 2012,
 		},
-	})
+	}
+	file, err := group.envFile()
 	if err != nil {
 		t.Error("did not expect error", err)
 		return
 	}
 
-	got := len(loboutFile.(*GOLibFile).Body)
-	if got != 992 {
-		t.Errorf("got '%d', expected '%d'", got, 992)
-		return
+	got := file.Body
+	for _, want := range []string{"SomePage", "SomeSecondPage", "var routeTable = map[PageRender]string{", `"abc": "?v=123"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("generated environment missing %q", want)
+		}
 	}
 }

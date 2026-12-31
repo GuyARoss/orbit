@@ -13,7 +13,7 @@ import (
 )
 
 func TestFirstMatch(t *testing.T) {
-	l := webwrap.JSWebWrapperList([]webwrap.JSWebWrapper{&mock.MockWrapper{true, false}})
+	l := webwrap.JSWebWrapperList{&mock.MockWrapper{Satisfy: true}}
 
 	doc := jsparse.NewEmptyDocument()
 

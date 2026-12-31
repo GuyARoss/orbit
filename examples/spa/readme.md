@@ -5,6 +5,5 @@ This project demonstrates a react SPA with orbit.
 ## Setup
 
 1. Run `npm install` to install the required dependencies.
-2. Run the orbit build command, you can use the command `orbit build --pacname=orbitgen`
-3. Run with `go run main.go` to run the project.
-4. Navigate to localhost:3003 in your web browser.
+2. Run `orbit build --spa_entry_path=pages/app.jsx`.
+3. Open `dist/index.html` in your browser.

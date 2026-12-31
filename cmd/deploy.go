@@ -13,9 +13,10 @@ import (
 )
 
 var deployCMD = &cobra.Command{
-	Use:   "deploy",
-	Short: "deploy",
-	Run: func(cmd *cobra.Command, args []string) {
+	Use:          "deploy",
+	Short:        "deploy",
+	SilenceUsage: true,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		logger := log.NewDefaultLogger()
 
 		// this entire "deploy" cmd is based off of an experimental feature
@@ -26,27 +27,22 @@ var deployCMD = &cobra.Command{
 		}
 
 		buildOpts := internal.NewBuildOptsFromViper()
+		buildOpts.NoWrite = true
 		buildOpts.RequiredDirs = []string{
 			viper.GetString("static_out_dir"),
 		}
 
 		components, err := internal.Build(buildOpts)
 		if err != nil {
-			panic(err)
+			return err
 		}
 
 		staticBuild := internal.NewStaticBuild(buildOpts, viper.GetString("static_out_dir"))
-		err = staticBuild.Build(components)
-
-		if err != nil {
-			logger.Error(err.Error())
-		}
+		return staticBuild.Build(components)
 	},
 }
 
 func init() {
-	var staticOut string
-
-	deployCMD.PersistentFlags().StringVar(&staticOut, "static_out_dir", "./static", "path for the static file directory")
-	viper.BindPFlag("staticout", deployCMD.PersistentFlags().Lookup("static_out_dir"))
+	deployCMD.PersistentFlags().String("static_out_dir", "./static", "path for the static file directory")
+	viper.BindPFlag("static_out_dir", deployCMD.PersistentFlags().Lookup("static_out_dir"))
 }

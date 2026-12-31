@@ -9,19 +9,14 @@ func reactCSR(ctx context.Context, bundleKey string, data []byte, doc *htmlDoc) 
 		doc.Head = append(doc.Head, fmt.Sprintf(`<script id="orbit_manifest" type="application/json">%s</script>`, data))
 		ctx = context.WithValue(ctx, OrbitManifest, true)
 	}
-	doc.Body = append(doc.Body, fmt.Sprintf(`<script class="orbit_bk" src="/p/%s.js"></script>`, bundleKey))
-	copy := doc.Body
-	// the doc body is adjusted +1 indices to insert the react frame at the front of the list
-	// this is due to react requiring the div id to exist before the necessary javascript is loaded in
-	doc.Body = make([]string, len(doc.Body)+1)
-	doc.Body[0] = fmt.Sprintf(`<div id="%s_react_frame"></div>`, bundleKey)
-	for i, c := range copy {
-		doc.Body[i+1] = c
-	}
+	doc.Body = append(doc.Body, fmt.Sprintf(`<script class="orbit_bk" src="/p/%s.js%s"></script>`, bundleKey, scriptVersion[bundleKey]))
+	// The mount point must precede the script that renders into it.
+	frame := fmt.Sprintf(`<div id="%s_react_frame"></div>`, bundleKey)
+	doc.Body = append([]string{frame}, doc.Body...)
 	return doc, ctx
 }
 var staticResourceMap = map[PageRender]bool{
-	ExampleTwoPage: true,
+	ExampleTwoPage: false,
 	ExamplePage: false,
 }
 var serverStartupTasks = []func(){}
@@ -48,13 +43,14 @@ const (
 	ExamplePage PageRender = "496a05464c3f5aa89e1d8bed7afe59d4"
 )
 
+var scriptVersion = map[string]string{
+	"fe9faa2750e8559c8c213c2c25c4ce73": "?v=a8d571706be367d1",
+	"496a05464c3f5aa89e1d8bed7afe59d4": "?v=ec79b1512f9dc6c4",
+}
+
 var pageDependencies = map[PageRender][]string{
-	ExampleTwoPage: {`<script src="/p/fc38086145547d465be97fec2e412a16.js"></script>`,
-`<script src="/p/a63649d90703a7b09f22aed8d310be5b.js"></script>`,
-},
-	ExamplePage: {`<script src="/p/fc38086145547d465be97fec2e412a16.js"></script>`,
-`<script src="/p/a63649d90703a7b09f22aed8d310be5b.js"></script>`,
-},
+	ExampleTwoPage: {},
+	ExamplePage: {},
 }
 
 	
@@ -73,4 +69,5 @@ const (
 
 var CurrentDevMode BundleMode = ProdBundleMode
 var routeTable = map[PageRender]string{
-ExampleTwoPage: "/second",}
+	ExampleTwoPage: "/second",
+}

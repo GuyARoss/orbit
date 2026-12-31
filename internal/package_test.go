@@ -6,12 +6,8 @@ package internal
 
 import (
 	"fmt"
-	"io/fs"
-	"io/ioutil"
 	"os"
 	"testing"
-
-	"github.com/GuyARoss/orbit/internal/assets"
 )
 
 func TestPackageJSONTemplateWrite(t *testing.T) {
@@ -40,13 +36,11 @@ func TestMakeDeleteFileStructure(t *testing.T) {
 	s := &FileStructure{
 		PackageName: "test",
 		OutDir:      d,
-		Assets:      make([]fs.DirEntry, 0),
-		Dist:        make([]fs.DirEntry, 0),
 		Mkdirs:      []string{mdir},
 	}
 	err := s.Make()
 	if err != nil {
-		t.Errorf(err.Error())
+		t.Fatal(err)
 	}
 
 	_, err = os.Stat(mdir)
@@ -71,35 +65,27 @@ func TestMakeDeleteFileStructure(t *testing.T) {
 }
 
 func BenchmarkMakeFileStructure(b *testing.B) {
-	ats, err := assets.AssetKeys()
-	if err != nil {
-		b.Errorf("unexpected error '%s'", err)
-		return
-	}
-
 	tDir := b.TempDir()
 	s := &FileStructure{
 		PackageName: "thing",
 		OutDir:      tDir,
-		Assets: []fs.DirEntry{
-			ats.AssetEntry(assets.WebPackConfig),
-			ats.AssetEntry(assets.SSRProtoFile),
-			ats.AssetEntry(assets.JsWebPackConfig),
-			ats.AssetEntry(assets.WebPackSWCConfig),
-		},
-		Mkdirs: []string{},
 	}
-
-	if err = s.Make(); err != nil {
-		b.Errorf("unexpected error '%s'", err)
-		return
+	for i := 0; i < b.N; i++ {
+		if err := s.Make(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
 func TestCachedEnvFromFile(t *testing.T) {
 	path := t.TempDir() + "/thing.go"
 
-	err := ioutil.WriteFile(path, []byte(`const ( 
+	err := os.WriteFile(path, []byte(`const (
+		// orbit:page
+		// orbit:page broken
+		Broken PageRender
+		// orbit:page pages/with spaces.jsx
+		WithSpaces PageRender = "cached-key"
 		// orbit:page .//pages/example2.jsx
 		ExampleTwoPage PageRender = "fe9faa2750e8559c8c213c2c25c4ce73"
 		// orbit:page .//pages/example.jsx
@@ -116,6 +102,9 @@ func TestCachedEnvFromFile(t *testing.T) {
 		return
 	}
 
+	if len(env) != 3 || env["pages/with spaces.jsx"] != "cached-key" {
+		t.Fatalf("unexpected cached pages: %v", env)
+	}
 	if env[".//pages/example2.jsx"] != "fe9faa2750e8559c8c213c2c25c4ce73" {
 		t.Errorf("expected bundle key to exist (0)")
 	}

@@ -1,6 +1,27 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## 0.21.1 (December 30, 2026)
+
+Enhancements:
+- [#177](https://github.com/GuyARoss/orbit/issues/177): Added support for declaring routes with `orbit:route` and passing page data with `SetPageProps`.
+- [#173](https://github.com/GuyARoss/orbit/issues/173): Added support for building standalone single-page applications with `orbit build`.
+- [#99](https://github.com/GuyARoss/orbit/issues/99): Added support for TypeScript and TSX pages.
+- Replaced Webpack, Babel and SWC with esbuild for bundling and incremental rebuilds.
+- Added the `--app_entry` flag to `orbit dev` to build and restart Go applications on file changes.
+- Renamed CLI flags to use snake_case and removed `--terminate_on_startup`.
+- Updated the documentation and added search.
+
+Bugfixes:
+- [#180](https://github.com/GuyARoss/orbit/issues/180): Fixed a build error caused by multiline imports.
+- [#166](https://github.com/GuyARoss/orbit/issues/166): Fixed an issue that caused multiple browser refreshes for a single file change.
+- [#164](https://github.com/GuyARoss/orbit/issues/164): Fixed detection of changes to imported index files.
+- [#160](https://github.com/GuyARoss/orbit/issues/160): Prevented `ErrTooRecentlyProcessed` from appearing in the browser error reporter.
+- [#158](https://github.com/GuyARoss/orbit/issues/158): Fixed an issue that prevented `orbit deploy` from building pages that import React.
+- Fixed CSS class name collisions between stylesheets with the same filename.
+- Fixed missing styles in server-rendered pages and static exports.
+- Fixed detection of changes to nested CSS imports.
+
 ## 0.21.0 (February 23, 2023)
 
 Enhancements:

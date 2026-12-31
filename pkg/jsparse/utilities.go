@@ -36,24 +36,7 @@ func pageExtension(importPath string) string {
 var ErrFunctionExport = errors.New("function export cannot be the name of the default export")
 var ErrInvalidName = errors.New("variable name is invalid")
 
-// extractDefaultExportName finds and returns an export name
-// (if applicable) found within the provided line.
-func extractDefaultExportName(line string) (string, error) {
-	exportData := strings.Split(line, string(ExportDefaultToken))
-	if len(exportData[1]) == 0 {
-		return "", ErrFunctionExport
-	}
-
-	possibleName := strings.Trim(exportData[1][1:], " ")
-
-	if !unicode.IsLetter(rune(possibleName[0])) {
-		return "", nil
-	}
-
-	return possibleName, nil
-}
-
-func parseArgs(line string) (JSDocArgList, error) {
+func parseArgs(line string) JSDocArgList {
 	isInCtx := false
 	args := make(JSDocArgList, 0)
 
@@ -104,22 +87,20 @@ func parseArgs(line string) (JSDocArgList, error) {
 		}
 	}
 
-	return args, nil
+	return args
 }
 
 func extractJSTokenName(line string, token JSToken) (string, error) {
-	exportData := strings.Split(line, string(token))
-	if len(exportData) == 0 {
+	_, rest, ok := strings.Cut(line, string(token))
+	if !ok {
 		return "", nil
 	}
-
-	if len(exportData[1]) == 0 {
+	if rest == "" {
 		return "", ErrFunctionExport
 	}
 
-	valid := []rune{}
-	for _, k := range exportData[1][1:] {
-		// @@todo validate i of 0 to ensure it is letter
+	var valid []rune
+	for _, k := range strings.TrimSpace(rest) {
 		if unicode.IsLetter(k) || unicode.IsNumber(k) {
 			valid = append(valid, k)
 			continue
@@ -157,6 +138,9 @@ func lineImportType(line string) ImportType {
 	pathToken := pathToken(line)
 	path := subsetRune(line, rune(pathToken), rune(pathToken))
 
+	if len(path) < 2 {
+		return ModuleImportType
+	}
 	if path[0] == '.' || path[0] == '/' {
 		return LocalImportType
 	}

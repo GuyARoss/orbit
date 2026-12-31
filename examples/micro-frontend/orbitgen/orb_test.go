@@ -3,9 +3,10 @@ package orbitgen
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -117,6 +118,7 @@ type mockHandle struct {
 	checkPath     func(string)
 	requestPath   string
 	requestMethod string
+	headers       map[string][]string
 }
 func (m *mockHandle) HandleFunc(path string, handler func(rw http.ResponseWriter, r *http.Request)) {
 	m.checkPath(path)
@@ -124,6 +126,7 @@ func (m *mockHandle) HandleFunc(path string, handler func(rw http.ResponseWriter
 		return
 	}
 	r, _ := http.NewRequest(m.requestMethod, m.requestPath, nil)
+	r.Header = m.headers
 	handler(m.writer, r)
 }
 func (m *mockHandle) Handle(path string, handler http.Handler)     { m.checkPath(path) }
@@ -132,12 +135,19 @@ func TestSetupMuxRequirements(t *testing.T) {
 	reg := false
 	s := &Serve{
 		mux: &mockHandle{
+			headers: map[string][]string{
+				"Accept-Encoding": {"gzip"},
+			},
 			requestPath:   "/test",
 			requestMethod: "get",
-			writer:        nil,
+			writer: &mockResponseWriter{
+				mockWriteHeader: func(statusCode int) {},
+				mockWrite:       func(b []byte) (int, error) { return 0, nil },
+				mockHeader:      func() http.Header { return make(http.Header) },
+			},
 			checkPath: func(s string) {
 				reg = true
-				// our bundler fileserver requires the /p/ path
+				// bundler fileserver requires the /p/ path
 				if s != "/p/" {
 					t.Error("invalid path")
 				}
@@ -145,9 +155,12 @@ func TestSetupMuxRequirements(t *testing.T) {
 		},
 		doc: &htmlDoc{[]string{}, []string{}},
 	}
-	s.setupMuxRequirements()
+	newServe := s.setupMuxRequirements()
 	if !reg {
 		t.Error("test routine did not resolve")
+	}
+	if newServe == nil {
+		t.Error("mux setup should not return nil")
 	}
 }
 type mockPage struct {
@@ -266,6 +279,41 @@ func TestHandleFunc(t *testing.T) {
 		}
 	}
 }
+func TestSetupMuxRequirements_BundleModes(t *testing.T) {
+	header := make(http.Header)
+	w := &mockResponseWriter{
+		mockWriteHeader: func(statusCode int) {},
+		mockWrite:       func(b []byte) (int, error) { return 0, nil },
+		mockHeader:      func() http.Header { return header },
+	}
+	s := &Serve{
+		mux: &mockHandle{
+			headers:       map[string][]string{},
+			requestPath:   "/test",
+			requestMethod: "get",
+			writer:        w,
+			checkPath:     func(s string) {},
+		},
+		doc: &htmlDoc{[]string{}, []string{}},
+	}
+	bundleModes := []struct {
+		mode   BundleMode
+		policy string
+	}{
+		{DevBundleMode, "no-cache, no-store, max-age=0, must-revalidate"},
+		{ProdBundleMode, "public, max-age=31536000, immutable"},
+	}
+	startingDevMode := CurrentDevMode
+	for _, m := range bundleModes {
+		CurrentDevMode = m.mode
+		s.setupMuxRequirements()
+		if w.Header().Get("Cache-Control") != m.policy {
+			t.Errorf("policy mismatch '%d' got '%s'", m.mode, w.Header().Get("Cache-Control"))
+			return
+		}
+	}
+	CurrentDevMode = startingDevMode
+}
 func TestHandleFuncs(t *testing.T) {
 	writer := &mockResponseWriter{
 		mockWriteHeader: func(statusCode int) {},
@@ -334,6 +382,19 @@ func TestHandleFuncs(t *testing.T) {
 			},
 			"/test/{cat}/{dog}", "/test/",
 		},
+		// status ok, standard multi-page render
+		{
+			func(code int) {
+				reg = true
+				if code != http.StatusOK {
+					t.Errorf("expected status 200 upon correct multi-page request%d", code)
+				}
+			},
+			func(c *Request) {
+				c.RenderPages(nil, "", "something_2")
+			},
+			"/test", "/test",
+		},
 	}
 	for _, d := range tt {
 		reg = false
@@ -361,7 +422,7 @@ func TestServe(t *testing.T) {
 		mux: &mockHandle{
 			requestPath:   "/test",
 			requestMethod: "get",
-			writer:        nil,
+			writer:        httptest.NewRecorder(),
 			checkPath:     func(s string) {},
 		},
 		doc: &htmlDoc{[]string{}, []string{}},
@@ -374,18 +435,20 @@ func TestServe(t *testing.T) {
 func TestBuildHTMLPages(t *testing.T) {
 	t.Run("use static content", func(t *testing.T) {
 		p := PageRender("thing")
-		staticResourceMap[p] = true
-		tmpDir := t.TempDir()
-		tempBdir := bundleDir
-		bundleDir = tmpDir
-		t.Cleanup(func() {
-			bundleDir = tempBdir
-		})
-		dir := fmt.Sprintf("%s%c%s", http.Dir(tmpDir), os.PathSeparator, p)
-		ioutil.WriteFile(dir, []byte("<body> thing </body> <head> thint2 </head>"), 0666)
-		o := buildHTMLPages([]byte(""), p)
-		if len(o.Head) != 1 && len(o.Body) != 1 {
-			t.Errorf("body and head len do not match")
+		useStaticPage(t, p)
+		wrapDocRender[p] = &DocumentRenderer{
+			fn: func(context.Context, string, []byte, *htmlDoc) (*htmlDoc, context.Context) {
+				t.Fatal("pre-rendered content and styles would be added twice")
+				return nil, nil
+			},
+		}
+		t.Cleanup(func() { delete(wrapDocRender, p) })
+		if err := os.WriteFile(filepath.Join(bundleDir, string(p)), []byte("<head>title</head><body>thing</body>"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		o := buildHTMLPages(nil, p)
+		if len(o.Head) != 1 || o.Head[0] != "title" || len(o.Body) != 1 || o.Body[0] != "thing" {
+			t.Errorf("unexpected static page contents: %+v", o)
 		}
 	})
 	t.Run("wrap content", func(t *testing.T) {
@@ -406,27 +469,42 @@ func TestBuildHTMLPages(t *testing.T) {
 		}
 	})
 }
-func TestParseStaticDocument(t *testing.T) {
-	t.Run("valid content", func(t *testing.T) {
-		tempDir := t.TempDir()
-		dir := fmt.Sprintf("%s/test.html", tempDir)
-		ioutil.WriteFile(dir, []byte("stuff"), 0666)
-		f, err := parseStaticDocument(dir)
-		if err != nil {
-			t.Errorf("should not throw error")
-		}
-		if f != "stuff" {
-			t.Errorf("did not get expected static document content")
-		}
+func useStaticPage(t *testing.T, page PageRender) {
+	t.Helper()
+	dir, resources := bundleDir, staticResourceMap
+	t.Cleanup(func() {
+		bundleDir, staticResourceMap = dir, resources
 	})
-	t.Run("no content", func(t *testing.T) {
-		_, err := parseStaticDocument("not real")
-		if err == nil {
-			t.Errorf("error should have been thrown")
-		}
-	})
+	bundleDir = t.TempDir()
+	staticResourceMap = map[PageRender]bool{page: true}
+}
+func TestReadStaticPage(t *testing.T) {
+	const page PageRender = "test"
+	useStaticPage(t, page)
+	if _, ok := readStaticPage(page); ok {
+		t.Fatal("missing file counted as a static page")
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, string(page)), []byte("content"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if data, ok := readStaticPage(page); !ok || string(data) != "content" {
+		t.Fatalf("unexpected static page %q", data)
+	}
+	staticResourceMap[page] = false
+	if _, ok := readStaticPage(page); ok {
+		t.Fatal("served a stale file for a live page")
+	}
+}
+// These tests exercise the public HTML template in isolation. The real SSR
+// worker runs from the application directory, outside this test directory.
+func isolateStartupTasks(t *testing.T) {
+	t.Helper()
+	saved := serverStartupTasks
+	serverStartupTasks = nil
+	t.Cleanup(func() { serverStartupTasks = saved })
 }
 func TestNew_ValidPublicDir(t *testing.T) {
+	isolateStartupTasks(t)
 	cpublicDir := publicDir
 	tempDir := t.TempDir()
 	publicDir = fmt.Sprintf("%s/public.html", tempDir)
@@ -456,6 +534,7 @@ func TestNew_ValidPublicDir(t *testing.T) {
 	publicDir = cpublicDir
 }
 func TestNew_InvalidPublicDir(t *testing.T) {
+	isolateStartupTasks(t)
 	cpublicDir := publicDir
 	publicDir = "not_a_valid_directory.fpea.toast"
 	s, err := New()

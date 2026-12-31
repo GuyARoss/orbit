@@ -5,16 +5,14 @@
 package internal
 
 import (
-	"context"
 	"fmt"
-	"io/fs"
+	"path/filepath"
 
-	"github.com/GuyARoss/orbit/internal/assets"
 	"github.com/GuyARoss/orbit/internal/libout"
 	"github.com/GuyARoss/orbit/internal/srcpack"
 	"github.com/GuyARoss/orbit/pkg/fsutils"
+	"github.com/GuyARoss/orbit/pkg/jsparse"
 	"github.com/GuyARoss/orbit/pkg/log"
-	"github.com/GuyARoss/orbit/pkg/webwrap"
 	"github.com/spf13/viper"
 )
 
@@ -49,7 +47,15 @@ func (opts *BuildOpts) FindAllPages() []string {
 	}
 
 	// TODO(pages): remove hardcode pages path
-	return fsutils.DirFiles(fmt.Sprintf("%s/pages", opts.ApplicationDir))
+	files := fsutils.DirFiles(fmt.Sprintf("%s/pages", opts.ApplicationDir))
+	pages := files[:0]
+	parser := jsparse.JSFileParser{}
+	for _, path := range files {
+		if parser.CanParse(path) {
+			pages = append(pages, path)
+		}
+	}
+	return pages
 }
 
 func NewBuildOptsFromViper() *BuildOpts {
@@ -65,79 +71,63 @@ func NewBuildOptsFromViper() *BuildOpts {
 	}
 }
 
-func Build(opts *BuildOpts) (srcpack.PackedComponentList, error) {
-	ats, err := assets.AssetKeys()
-	if err != nil {
+func (opts *BuildOpts) outputPaths() libout.FilePathOpts {
+	dir := filepath.Join(opts.OutDir, opts.PackageName)
+	return libout.FilePathOpts{
+		TestFile: filepath.Join(dir, "orb_test.go"),
+		EnvFile:  filepath.Join(dir, "orb_env.go"),
+		HTTPFile: filepath.Join(dir, "orb_http.go"),
+	}
+}
+
+// Both one-shot builds and dev sessions use the same page keys and outputs.
+func (opts *BuildOpts) prepare(incremental bool) (*srcpack.JSPacker, error) {
+	files := FileStructure{
+		OutDir: opts.OutDir, PackageName: opts.PackageName,
+		Mkdirs: opts.RequiredDirs, HotReload: incremental,
+	}
+	if opts.NoWrite && !incremental {
+		files.PackageName = ""
+	}
+	if err := files.Make(); err != nil {
 		return nil, err
 	}
-
-	s := &FileStructure{
-		PackageName: opts.PackageName,
-		OutDir:      opts.OutDir,
-		Assets: []fs.DirEntry{
-			ats.AssetEntry(assets.WebPackConfig),
-			ats.AssetEntry(assets.SSRProtoFile),
-			ats.AssetEntry(assets.JsWebPackConfig),
-			ats.AssetEntry(assets.WebPackSWCConfig),
-		},
-		Mkdirs: opts.RequiredDirs,
-	}
-
-	if err = s.Make(); err != nil {
+	keys, err := CachedEnvFromFile(opts.outputPaths().EnvFile)
+	if err != nil && files.PackageName != "" {
 		return nil, err
 	}
+	return srcpack.NewDefaultPacker(opts.ApplicationDir, keys, srcpack.BundleOptions{
+		Mode: opts.Mode, NodeModuleDir: opts.NodeModulePath,
+		OutDir: ".orbit/dist", Incremental: incremental,
+		Standalone: !incremental && opts.PriorityEntry != "",
+	}), nil
+}
 
-	pages := opts.FindAllPages()
-
-	// attempts to read the env file for the cached bundle information
-	c, err := CachedEnvFromFile(fmt.Sprintf("%s/%s/orb_env.go", opts.OutDir, opts.PackageName))
-	if err != nil && !opts.NoWrite {
-		return nil, err
-	}
-
-	packer := srcpack.NewDefaultPacker(log.NewDefaultLogger(), &srcpack.DefaultPackerOpts{
-		WebDir:           opts.ApplicationDir,
-		BundlerMode:      opts.Mode,
-		NodeModuleDir:    opts.NodeModulePath,
-		CachedBundleKeys: c,
-	})
-
-	components, err := packer.PackMany(pages)
-	if err != nil {
-		return nil, err
-	}
-
-	bg := libout.New(&libout.BundleGroupOpts{
+func (opts *BuildOpts) writePackage(components srcpack.PackedComponentList, port int) error {
+	group := libout.New(&libout.BundleGroupOpts{
 		PackageName:   opts.PackageName,
 		BaseBundleOut: ".orbit/dist",
 		BundleMode:    opts.Mode,
 		PublicDir:     opts.PublicPath,
-	})
+		HotReloadPort: port,
+	}, components)
+	return group.WriteLibout(opts.outputPaths())
+}
 
+func Build(opts *BuildOpts) (srcpack.PackedComponentList, error) {
+	packer, err := opts.prepare(false)
+	if err != nil {
+		return nil, err
+	}
+	components, err := packer.PackMany(opts.FindAllPages(), log.NewDefaultLogger())
+	if err != nil {
+		return nil, err
+	}
 	if !opts.NoWrite {
-		ctx := context.Background()
-		ctx = context.WithValue(ctx, webwrap.BundlerID, opts.Mode)
-
-		if err = bg.AcceptComponents(ctx, components, &webwrap.CacheDOMOpts{
-			CacheDir:  ".orbit/dist",
-			WebPrefix: "/p/",
-		}); err != nil {
-			return nil, err
-		}
-
-		liboutFiles := libout.NewGOLibout(
-			ats.AssetKey(assets.Tests),
-			ats.AssetKey(assets.PrimaryPackage),
-		)
-
-		if err = bg.WriteLibout(liboutFiles, &libout.FilePathOpts{
-			TestFile: fmt.Sprintf("%s/%s/orb_test.go", opts.OutDir, opts.PackageName),
-			EnvFile:  fmt.Sprintf("%s/%s/orb_env.go", opts.OutDir, opts.PackageName),
-			HTTPFile: fmt.Sprintf("%s/%s/orb_http.go", opts.OutDir, opts.PackageName),
-		}); err != nil {
+		if err := opts.writePackage(components, 0); err != nil {
+			components.Dispose()
 			return nil, err
 		}
 	}
-
 	return components, nil
 }

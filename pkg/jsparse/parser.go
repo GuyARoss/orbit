@@ -6,9 +6,9 @@ package jsparse
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -17,23 +17,22 @@ type JSParser interface {
 	CanParse(path string) bool
 }
 
-type JSFileParser struct{}
+type JSFileParser struct {
+	// MetadataOnly skips import rewriting and source retention when esbuild
+	// owns the original module and only page metadata is needed.
+	MetadataOnly bool
+}
 
 func (p *JSFileParser) CanParse(path string) bool {
-	validExts := []string{"jsx", "js"}
-	ext := strings.Split(path, ".")
-
-	for _, e := range validExts {
-		if ext[len(ext)-1] == e {
-			return true
-		}
+	switch filepath.Ext(path) {
+	case ".jsx", ".js", ".tsx", ".ts":
+		return !strings.HasSuffix(path, ".d.ts")
 	}
-
 	return false
 }
 
 func (p *JSFileParser) Parse(pageDir string, webDir string) (JSDocument, error) {
-	if len(pageDir) >= 2 && pageDir[0:2] != "./" {
+	if !filepath.IsAbs(pageDir) && len(pageDir) >= 2 && pageDir[0:2] != "./" {
 		pageDir = fmt.Sprintf("./%s", pageDir)
 	}
 
@@ -44,18 +43,19 @@ func (p *JSFileParser) Parse(pageDir string, webDir string) (JSDocument, error) 
 	defer file.Close()
 
 	scanner := bufio.NewScanner(file)
-	scanner.Split(bufio.ScanLines)
 
 	page := NewDocument(webDir, pageDir)
+	page.metadataOnly = p.MetadataOnly
 
-	ctx := context.Background()
 	for scanner.Scan() {
-		ctx, err = page.tokenizeLine(ctx, pageDir, scanner.Text())
-		if err != nil {
+		if err := page.tokenizeLine(pageDir, scanner.Text()); err != nil {
 			return nil, err
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
 	if page.name == "" {
 		page.name = defaultPageName(pageDir)
 	}

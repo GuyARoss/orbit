@@ -5,6 +5,8 @@
 package cmd
 
 import (
+	"os"
+
 	"github.com/GuyARoss/orbit/pkg/log"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -75,6 +77,6 @@ func Execute() {
 	RootCMD.AddCommand(initCMD)
 
 	if err := RootCMD.Execute(); err != nil {
-		panic(err)
+		os.Exit(1)
 	}
 }

@@ -7,8 +7,7 @@ package experiments
 import "github.com/GuyARoss/orbit/pkg/log"
 
 type Features struct {
-	PreferSSR         bool
-	PreferSWCCompiler bool
+	PreferSSR bool
 }
 
 var GlobalExperimentalFeatures *Features = &Features{}
@@ -20,8 +19,7 @@ func Load(logger log.Logger, features []string) error {
 			GlobalExperimentalFeatures.PreferSSR = true
 			logger.Warn("experimental feature 'prefer ssr' enabled\n")
 		case "swc":
-			GlobalExperimentalFeatures.PreferSWCCompiler = true
-			logger.Warn("experimental feature 'prefer swc compiler' enabled\n")
+			logger.Warn("the swc option is obsolete, Orbit uses esbuild\n")
 		}
 	}
 
